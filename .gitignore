@@ -1,23 +1,23 @@
-# ---- 构建产物 ----
+# ---- 构建缓存与链接 ----
 .build/
+.build */
+.build 2
+*.xcworkspace/
+.swiftpm/
+xcuserdata/
+
+# ---- 安装包与中间产物 ----
 dist/
 *.dmg
 *.pkg
 *.app
+*.tmp
+*.log
 
-# ---- SwiftPM / Xcode ----
-.swiftpm/
-xcuserdata/
-
-# ---- macOS ----
+# ---- 本机配置与临时文件 ----
 .DS_Store
 ._*
 .Spotlight-V100
 .Trashes
-
-# ---- 本地工作数据（含个人笔记、账号 ID 等，不入库）----
 .workbuddy-ai/
-
-# ---- 本地日志 / 临时文件 ----
-*.log
-*.tmp
+.quota-local/

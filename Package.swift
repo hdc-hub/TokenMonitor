@@ -6,10 +6,18 @@ let package = Package(
     platforms: [
         .macOS(.v14)
     ],
+    products: [
+        .executable(name: "TokenMonitor", targets: ["TokenMonitor"])
+    ],
     targets: [
         .executableTarget(
             name: "TokenMonitor",
             path: "Sources/TokenMonitor"
+        ),
+        .testTarget(
+            name: "TokenMonitorTests",
+            dependencies: ["TokenMonitor"],
+            path: "Tests/TokenMonitorTests"
         )
     ]
 )

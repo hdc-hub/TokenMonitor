@@ -1,122 +1,493 @@
 import SwiftUI
+import AppKit
+import Combine
 
 @main
 struct TokenMonitorApp: App {
-    @StateObject private var state = AppState()
+    @StateObject private var state: AppState
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    init() {
+        let state = AppState()
+        _state = StateObject(wrappedValue: state)
+        AppState.shared = state
+    }
 
     var body: some Scene {
         MenuBarExtra {
-            PanelView()
-                .environmentObject(state)
+            PanelView().environmentObject(state)
         } label: {
             MenuBarLabel(state: state)
         }
         .menuBarExtraStyle(.window)
+        .commands {
+            SettingsCommands()
+        }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Task { @MainActor in
-            AlertEngine.shared.requestAuthorization()
+        if let app = NSApp, let state = AppState.shared {
+            switch state.appearance {
+            case .system: app.appearance = nil
+            case .light: app.appearance = NSAppearance(named: .aqua)
+            case .dark: app.appearance = NSAppearance(named: .darkAqua)
+            }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { SettingsWindowController.shared.show() }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared?.stop()
+    }
+
+    @MainActor @objc func openSettings() {
+        SettingsWindowController.shared.show()
     }
 }
 
-/// 菜单栏常驻标签：图标 + **当前轮播到的那一家**的剩余百分比。
-///
-/// 之所以只显示一家：三家并排写成 `GR 37% · CX 20% · GP 85%` 太长，
-/// 菜单栏那一格会宽到把旁边的图标挤掉。改成轮流显示，颜色跟着它自己的额度状态走。
-struct MenuBarLabel: View {
-    @ObservedObject var state: AppState
-    @AppStorage("menuBarShowsBalance") private var showsBalance: Bool = true
+// MARK: - 账号编辑器（设置窗口内，不依赖菜单栏弹窗）
 
-    private var status: MenuBarStatus { state.menuBarStatus() }
+struct AccountEditorView: View {
+    @EnvironmentObject var state: AppState
+    let account: APIAccount?
+    let onDone: () -> Void
+    let onCancel: () -> Void
+
+    @LocalState private var name = ""
+    @LocalState private var provider: Provider = .codex
+    @LocalState private var apiKey = ""
+    @LocalState private var threshold = "20"
+    @LocalState private var enabled = true
+    @LocalState private var alertEnabled = true
+    @LocalState private var showsInOverview = true
+    @LocalState private var showsInMenuBar = true
+    @LocalState private var shortName = ""
+    @LocalState private var menuBarWindow: WindowPreference = .lowest
+    @LocalState private var overviewWindow: WindowPreference? = nil
+    @LocalState private var showsReset = false
+    @LocalState private var showsPlan = false
+    @LocalState private var showsExtra = false
+    @LocalState private var showsCredentialExpiry = false
+    @LocalState private var credentialKind: LocalCredentialKind = .authFile
+    @LocalState private var authPath = ""
+    @LocalState private var accountIDHint = ""
+    @LocalState private var test: TestState = .idle
+    @LocalState private var confirmDelete = false
+    @LocalState private var cnyThreshold = "10"
+    @LocalState private var usdThreshold = "2"
+    @LocalState private var saveError: String?
+    @LocalState private var testGeneration: Int = 0
+
+    enum TestState: Equatable {
+        case idle, running
+        case success(String)
+        case failure(String)
+    }
+
+    private var isEditing: Bool { account != nil }
+    private var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedPath: String { authPath.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        HStack(spacing: 3) {
-            // 有彩色版本就用彩色图，取不到再退回普通符号（形状本身也能区分状态）
-            if let icon = MenuBarIcon.image(symbol: state.menuBarSymbol(), status: status) {
-                Image(nsImage: icon)
-            } else {
-                Image(systemName: state.menuBarSymbol())
+        Form {
+            Section("账号") {
+                TextField("名称", text: $name, prompt: Text(placeholderName))
+                Picker("服务商", selection: Binding(get: { provider }, set: { value in
+                    guard !isEditing, value != provider else { return }
+                    provider = value
+                    clearCredentialInputs()
+                    credentialKind = value == .deepseek ? .apiKey : .authFile
+                    threshold = value == .deepseek ? "10" : String(format: "%.0f", state.defaultAlertThreshold)
+                })) {
+                    ForEach(Provider.allCases) { item in Text(item.displayName).tag(item) }
+                }
+                .disabled(isEditing)
+                TextField("菜单栏简称", text: $shortName, prompt: Text(provider.menuBarPrefix))
             }
 
-            if showsBalance && !state.menuBarText().isEmpty {
-                Text(state.menuBarText())
-                    // 用默认字体的等宽数字：design: .monospaced 是 SF Mono，
-                    // 数字 0 带斜杠，菜单栏上「CX 0%」会读成「CX Ø%」。
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(MenuBarIcon.color(for: status))
-                    .lineLimit(1)
-                    .fixedSize()
+            Section("凭据") {
+                if provider.usesAuthFile {
+                    Picker("凭据来源", selection: Binding(get: { credentialKind }, set: { value in
+                        guard value != credentialKind else { return }
+                        credentialKind = value
+                        clearCredentialInputs()
+                    })) {
+                        ForEach([LocalCredentialKind.authFile, .pastedToken]) { item in
+                            Text(item.displayName).tag(item)
+                        }
+                    }
+                    switch credentialKind {
+                    case .authFile:
+                        TextField("auth.json 路径（留空用默认）", text: $authPath)
+                        Text(defaultAuthPlaceholder).font(.caption).foregroundStyle(.secondary)
+                    default:
+                        SecureField(isEditing ? "access_token（留空表示不修改）" : "access_token", text: $apiKey)
+                        if provider == .codex {
+                            TextField("ChatGPT account id（可选）", text: $accountIDHint)
+                        }
+                        Text(pastedTokenWarning).font(.caption).foregroundStyle(.orange)
+                    }
+                } else if provider == .gemini {
+                    Text("Gemini Pro 使用本机 Antigravity 的登录凭据从云端获取额度，无需手动输入 API Key。关掉 Antigravity 后仍可读取，前提是本机登录过一次。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    SecureField(isEditing ? "API Key（留空表示不修改）" : "DeepSeek API Key", text: $apiKey)
+                    Text("仅发送到 https://api.deepseek.com/user/balance，只查询余额，不发送模型请求。Key 加密保存在本机。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let account, state.needsKey(account) {
+                        Label("当前凭据缺失或无效，请重新填写 API Key。", systemImage: "key.fill")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                HStack {
+                    Button("测试连接") { runTest() }.disabled(!canTest || test == .running)
+                    testStatus
+                }
+            }
+
+            Section("显示") {
+                Toggle("启用监控", isOn: $enabled)
+                Toggle("显示在总览", isOn: $showsInOverview)
+                Toggle("显示在菜单栏", isOn: $showsInMenuBar)
+                Text("停用后停止请求与预警，但保留显示偏好。隐藏只影响对应视图，监控仍会继续。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if provider.isPercentBased {
+                    Picker("菜单栏周期", selection: $menuBarWindow) {
+                        ForEach(WindowPreference.allCases) { pref in Text(pref.displayName).tag(pref) }
+                    }
+                    Picker("总览周期", selection: Binding(
+                        get: { overviewWindow ?? .lowest },
+                        set: { overviewWindow = $0 == .lowest ? nil : $0 }
+                    )) {
+                        Text("全部").tag(WindowPreference.lowest)
+                        Text("短周期").tag(WindowPreference.primary)
+                        Text("长周期").tag(WindowPreference.secondary)
+                    }
+                    Toggle("菜单栏显示重置时间", isOn: $showsReset)
+                    Toggle("菜单栏显示套餐", isOn: $showsPlan)
+                    Toggle("菜单栏显示额外额度", isOn: $showsExtra)
+                    Toggle("菜单栏显示凭据到期", isOn: $showsCredentialExpiry)
+                }
+            }
+
+            Section("通知") {
+                Toggle("低额度通知", isOn: $alertEnabled)
+                    .onChange(of: alertEnabled) { _, newValue in
+                        if newValue, !state.environment.isDemo, !state.environment.isTest,
+                           !state.environment.disableNotifications {
+                            AlertEngine.shared.requestAuthorizationIfNeeded()
+                        }
+                    }
+                if provider.isPercentBased {
+                    HStack {
+                        Text("预警线")
+                        Spacer()
+                        TextField("20", text: $threshold).textFieldStyle(.roundedBorder).frame(width: 80)
+                        Text("%")
+                    }
+                } else {
+                    HStack {
+                        Text("CNY 预警线")
+                        Spacer()
+                        TextField("10", text: $cnyThreshold).textFieldStyle(.roundedBorder).frame(width: 80)
+                        Text("¥")
+                    }
+                    HStack {
+                        Text("USD 预警线")
+                        Spacer()
+                        TextField("2", text: $usdThreshold).textFieldStyle(.roundedBorder).frame(width: 80)
+                        Text("$")
+                    }
+                    Text("按币种独立设置，建议 CNY 10、USD 2；不换汇、不相加。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                HStack {
+                    if isEditing {
+                        Button("删除账号", role: .destructive) {
+                            if confirmDelete { if let account { state.deleteAccount(account); onCancel() } }
+                            else { confirmDelete = true }
+                        }
+                    }
+                    Spacer()
+                    Button("取消", action: onCancel).keyboardShortcut(.cancelAction)
+                    Button(isEditing ? "保存" : "添加") { submit() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSubmit)
+                }
+                if confirmDelete {
+                    Text("再次点击「删除账号」确认。只删除 Quota 的记录和本机保存的 Key，不会删除外部 CLI 的登录文件。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if let saveError {
+                    Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
             }
         }
-        // 换一家时让文字和颜色过渡一下，否则每 5 秒硬切一次看着像在闪
-        .animation(.easeInOut(duration: 0.25), value: state.menuBarRotation)
+        .formStyle(.grouped)
+        .onAppear { prefill() }
+    }
+
+    // 仅用户选择不同服务或来源时清空输入。预填直接赋值，不触发 Picker 的 setter。
+    private func clearCredentialInputs() {
+        testGeneration += 1
+        test = .idle
+        apiKey = ""
+        authPath = ""
+        accountIDHint = ""
+        saveError = nil
+    }
+
+    private var placeholderName: String {
+        switch provider {
+        case .codex: return "例如：Codex 主力"
+        case .gemini: return "例如：Gemini Pro 本机"
+        case .grok: return "例如：Grok 主力"
+        case .deepseek: return "例如：DeepSeek API"
+        }
+    }
+
+    private var defaultAuthPlaceholder: String {
+        provider == .grok ? "留空 = ~/.grok/auth.json" : "留空 = ~/.codex/auth.json"
+    }
+
+    private var pastedTokenWarning: String {
+        provider == .grok
+            ? "Grok 的 access_token 约 6 小时有效；推荐使用 auth.json，程序会在过期时续期并写回。"
+            : "粘贴的 token 约 10 天有效；Codex 的 refresh_token 会轮换，程序刻意不自动续期。"
+    }
+
+    @ViewBuilder
+    private var testStatus: some View {
+        switch test {
+        case .idle: EmptyView()
+        case .running: ProgressView().controlSize(.small)
+        case .success(let detail): Label(detail, systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+        case .failure(let message): Label(message, systemImage: "xmark.circle.fill").foregroundStyle(.red).font(.caption)
+        }
+    }
+
+    private var canTest: Bool {
+        if provider == .gemini { return true }
+        if provider == .deepseek {
+            return !trimmedKey.isEmpty || (isEditing && account.map { state.lookupCredential($0.id).value != nil } == true)
+        }
+        return credentialKind == .authFile ? true : !trimmedKey.isEmpty
+    }
+
+    private var canSubmit: Bool {
+        guard !isEditing else { return true }
+        if provider == .gemini { return true }
+        if provider == .deepseek { return !trimmedKey.isEmpty }
+        return credentialKind == .authFile ? true : !trimmedKey.isEmpty
+    }
+
+    private func prefill() {
+        guard let account else {
+            credentialKind = provider == .deepseek ? .apiKey : .authFile
+            threshold = provider == .deepseek ? "10" : String(format: "%.0f", state.defaultAlertThreshold)
+            return
+        }
+        name = account.name
+        provider = account.provider
+        threshold = String(format: "%.0f", account.alertThreshold)
+        cnyThreshold = String(format: "%.2f", account.deepSeekThresholds?["CNY"] ?? 10)
+        usdThreshold = String(format: "%.2f", account.deepSeekThresholds?["USD"] ?? 2)
+        enabled = account.isEnabled
+        alertEnabled = account.alertEnabled
+        showsInOverview = account.showsInOverview
+        showsInMenuBar = account.showsInMenuBar
+        shortName = account.shortName
+        menuBarWindow = account.menuBarWindow
+        overviewWindow = account.overviewWindow
+        showsReset = account.menuBarShowsReset
+        showsPlan = account.menuBarShowsPlan
+        showsExtra = account.menuBarShowsExtra
+        showsCredentialExpiry = account.menuBarShowsCredentialExpiry
+        credentialKind = account.credentialKind
+        authPath = account.authFilePath ?? ""
+        accountIDHint = account.accountIDHint ?? ""
+    }
+
+    private func runTest() {
+        if state.environment.isDemo || state.environment.isTest || state.environment.disableNetwork {
+            test = .failure("演示与测试模式已禁用真实连接验证")
+            return
+        }
+        testGeneration += 1
+        let generation = testGeneration
+        test = .running
+        let provider = self.provider
+        let key = trimmedKey
+        let accountID = account?.id
+        let credentialKind = self.credentialKind
+        let authURL: URL = trimmedPath.isEmpty
+            ? (provider == .grok ? GrokAuthStore.defaultAuthFileURL : CodexAuthStore.defaultAuthFileURL)
+            : URL(fileURLWithPath: (trimmedPath as NSString).expandingTildeInPath)
+        let hint = accountIDHint.isEmpty ? nil : accountIDHint
+        Task { @MainActor in
+            guard generation == self.testGeneration, provider == self.provider else { return }
+            do {
+                let detail: String
+                switch provider {
+                case .deepseek:
+                    let saved: String? = {
+                        if !key.isEmpty { return key }
+                        guard let accountID, case .found(let value) = state.lookupCredential(accountID) else { return nil }
+                        return value
+                    }()
+                    guard let saved else { throw DeepSeekError.invalidKey }
+                    let payload = try await DeepSeekBalanceService.shared.fetch(apiKey: saved)
+                    detail = "连接正常 · " + payload.balanceInfos.map { QuotaCurrency.format($0.totalBalance, currency: $0.currency) }.joined(separator: " / ")
+                case .grok:
+                    let credential: GrokCredential = credentialKind == .authFile ? .authFile(authURL) : .token(key)
+                    let usage = try await GrokUsageService.shared.fetch(credential: credential)
+                    detail = "连接正常" + (usage.lowestRemaining.map { " · 剩余 \(Int($0.rounded()))%" } ?? "")
+                case .codex:
+                    let credential: CodexCredential = credentialKind == .authFile ? .authFile(authURL) : .token(key, accountID: hint)
+                    let usage = try await CodexUsageService.shared.fetch(credential: credential)
+                    let remaining = [usage.primary, usage.secondary].compactMap { $0?.remainingPercent }.min()
+                    detail = "连接正常" + (remaining.map { " · 剩余 \(Int($0.rounded()))%" } ?? "")
+                case .gemini:
+                    let usage = try await GeminiProService.shared.fetch()
+                    let remaining = [usage.primary, usage.secondary].compactMap { $0?.remainingPercent }.min()
+                    detail = "连接正常" + (remaining.map { " · 剩余 \(Int($0.rounded()))%" } ?? "")
+                }
+                guard generation == self.testGeneration, provider == self.provider else { return }
+                test = .success(detail)
+            } catch {
+                guard generation == self.testGeneration, provider == self.provider else { return }
+                test = .failure(error.localizedDescription)
+            }
+        }
+    }
+
+    private func submit() {
+        let value = Double(threshold) ?? (provider == .deepseek ? 10 : state.defaultAlertThreshold)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let account {
+            var updated = account
+            updated.name = cleanName.isEmpty ? account.name : cleanName
+            updated.alertThreshold = value
+            updated.isEnabled = enabled
+            updated.alertEnabled = alertEnabled
+            updated.showsInOverview = showsInOverview
+            updated.showsInMenuBar = showsInMenuBar
+            updated.shortName = shortName
+            updated.menuBarWindow = menuBarWindow
+            updated.menuBarShowsReset = showsReset
+            updated.menuBarShowsPlan = showsPlan
+            updated.menuBarShowsExtra = showsExtra
+            updated.menuBarShowsCredentialExpiry = showsCredentialExpiry
+            updated.overviewWindow = overviewWindow
+            if provider == .deepseek {
+                var thresholds = account.deepSeekThresholds ?? [:]
+                if let value = Double(cnyThreshold), value >= 0 { thresholds["CNY"] = value }
+                if let value = Double(usdThreshold), value >= 0 { thresholds["USD"] = value }
+                updated.deepSeekThresholds = thresholds
+            }
+            let currentKey: String?
+            if provider.usesAuthFile {
+                updated.credentialKind = credentialKind
+                updated.authFilePath = credentialKind == .authFile ? (trimmedPath.isEmpty ? nil : trimmedPath) : nil
+                if credentialKind == .pastedToken && provider == .codex {
+                    updated.accountIDHint = accountIDHint.isEmpty ? nil : accountIDHint
+                } else if credentialKind != account.credentialKind {
+                    updated.accountIDHint = nil
+                }
+                currentKey = credentialKind == .pastedToken ? trimmedKey : nil
+            } else if provider == .deepseek {
+                currentKey = trimmedKey
+            } else {
+                currentKey = nil
+            }
+            let saved = state.updateAccount(updated, newKey: (currentKey?.isEmpty == false) ? currentKey : nil)
+            if saved { onDone() }
+            else { saveError = "保存失败，请检查凭据文件或数据目录权限后重试。" }
+        } else {
+            var created = APIAccount(name: cleanName.isEmpty ? provider.displayName : cleanName,
+                                     provider: provider, alertThreshold: value)
+            created.alertEnabled = alertEnabled
+            created.isEnabled = enabled
+            created.showsInOverview = showsInOverview
+            created.showsInMenuBar = showsInMenuBar
+            created.shortName = shortName
+            created.menuBarWindow = menuBarWindow
+            created.menuBarShowsReset = showsReset
+            created.menuBarShowsPlan = showsPlan
+            created.menuBarShowsExtra = showsExtra
+            created.menuBarShowsCredentialExpiry = showsCredentialExpiry
+            created.overviewWindow = overviewWindow
+            created.credentialKind = provider == .deepseek ? .apiKey : credentialKind
+            created.authFilePath = provider.usesAuthFile && credentialKind == .authFile
+                ? (trimmedPath.isEmpty ? nil : trimmedPath) : nil
+            created.accountIDHint = provider == .codex && credentialKind == .pastedToken
+                ? (accountIDHint.isEmpty ? nil : accountIDHint) : nil
+            let currentKey: String?
+            if provider.usesAuthFile { currentKey = credentialKind == .pastedToken ? trimmedKey : nil }
+            else if provider == .deepseek { currentKey = trimmedKey }
+            else { currentKey = nil }
+            if provider == .deepseek {
+                var thresholds: [String: Double] = [:]
+                if let value = Double(cnyThreshold), value >= 0 { thresholds["CNY"] = value }
+                if let value = Double(usdThreshold), value >= 0 { thresholds["USD"] = value }
+                created.deepSeekThresholds = thresholds
+            }
+            let saved = state.addAccount(created, apiKey: (currentKey?.isEmpty == false) ? currentKey : nil)
+            if saved { onDone() }
+            else { saveError = "保存失败，请检查凭据文件或数据目录权限后重试。" }
+        }
     }
 }
 
-/// 菜单栏图标上色。
-///
-/// 菜单栏默认把标签内容当**模板图**处理 —— 只取 alpha，颜色会被抹掉。
-/// 所以这里把 SF Symbol 先画进一张自建 NSImage，用 sourceAtop 上色，再把 isTemplate 关掉。
-///
-/// 配色和环形图同口径（≥50% 绿 / ≥20% 橙 / <20% 红），
-/// 这样面板里 Grok 是橙环、菜单栏轮到 Grok 也是橙字，不会出现「同一个数字两个颜色」。
-@MainActor
-enum MenuBarIcon {
+// MARK: - 菜单栏快捷入口与快捷键
 
-    static func color(for status: MenuBarStatus) -> Color {
-        switch status {
-        case .normal:   return .green
-        case .warning:  return .orange
-        case .critical: return .red
-        case .error:    return .red
-        case .loading:  return .secondary
+extension AppState {
+    @MainActor private static var sharedStorage: AppState?
+    @MainActor static var shared: AppState? {
+        get { sharedStorage }
+        set { sharedStorage = newValue }
+    }
+}
+
+struct SettingsCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("设置…") { SettingsWindowController.shared.show() }
+                .keyboardShortcut(",", modifiers: .command)
+        }
+        CommandGroup(replacing: .appInfo) {
+            Button("关于 Quota") { SettingsFocus.shared.section = .about; SettingsWindowController.shared.show() }
+        }
+        CommandGroup(replacing: .appTermination) {
+            Button("退出 Quota") { NSApplication.shared.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
         }
     }
+}
 
-    private static func nsColor(for status: MenuBarStatus) -> NSColor {
-        switch status {
-        case .normal:   return .systemGreen
-        case .warning:  return .systemOrange
-        case .critical: return .systemRed
-        case .error:    return .systemRed
-        case .loading:  return .secondaryLabelColor
+
+/// 把 SwiftUI 的 Window 场景登记到共享控制器，确保 ⌘, 和重复打开复用同一窗口。
+struct SettingsWindowAdopter: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window { SettingsWindowController.shared.adopt(window) }
         }
+        return view
     }
-
-    private static var cache: [String: NSImage] = [:]
-
-    static func image(symbol: String, status: MenuBarStatus) -> NSImage? {
-        // 加载态不上色：留成系统模板图，能跟着浅色/深色菜单栏自动变色。
-        // 上色成灰/黑反而会在深色菜单栏下看不见。
-        guard status != .loading else { return nil }
-
-        let key = "\(symbol)|\(status)"
-        if let cached = cache[key] { return cached }
-
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        guard let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else { return nil }
-
-        let tinted = tint(base, with: nsColor(for: status))
-        cache[key] = tinted
-        return tinted
-    }
-
-    private static func tint(_ image: NSImage, with color: NSColor) -> NSImage {
-        let size = image.size
-        let result = NSImage(size: size, flipped: false) { rect in
-            image.draw(in: rect)
-            color.set()
-            rect.fill(using: .sourceAtop)
-            return true
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window { SettingsWindowController.shared.adopt(window) }
         }
-        // 关键：关掉模板模式，否则菜单栏还是会把颜色抹成单色
-        result.isTemplate = false
-        return result
     }
 }

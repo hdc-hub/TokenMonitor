@@ -224,7 +224,7 @@ enum GrokAuthStore {
         guard let data = try? Data(contentsOf: url),
               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var entry = root[auth.entryKey] as? [String: Any] else {
-            DebugLog.write("Grok 凭据：写回前读不到 \(url.lastPathComponent)，跳过写回")
+            DebugLog.write(.credentialsSaveFailed)
             return false
         }
 
@@ -249,11 +249,11 @@ enum GrokAuthStore {
             try FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                   ofItemAtPath: tmp.path)
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            DebugLog.write("Grok 凭据：续期成功，已写回 auth.json")
+            DebugLog.write(.grokTokenRefreshed)
             return true
         } catch {
             try? FileManager.default.removeItem(at: tmp)
-            DebugLog.write("Grok 凭据：写回失败 \(error.localizedDescription)")
+            DebugLog.write(.credentialsSaveFailed)
             return false
         }
     }
@@ -654,12 +654,12 @@ final class GrokUsageService {
 
         // 写回是「尽力而为」：CLI 可能正开着，锁也可能拿不到。
         // 失败就只在内存里用，不让整个查询挂掉。
-        let wrote = GrokAuthStore.save(updated,
+        _ = GrokAuthStore.save(updated,
                                        accessToken: accessToken,
                                        refreshToken: newRefresh,
                                        expiresAt: expiresAt,
                                        to: fileURL)
-        DebugLog.write("Grok 凭据续期：拿到新 token（\(Int(expiresIn / 3600)) 小时），写回\(wrote ? "成功" : "失败")")
+        DebugLog.write(.grokTokenRefreshed)
         return updated
     }
 

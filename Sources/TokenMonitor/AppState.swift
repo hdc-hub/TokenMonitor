@@ -1,805 +1,1349 @@
 import Foundation
+import Combine
 import SwiftUI
 
-/// 菜单栏的状态档位。
-///
-/// 和环形图共用同一套配色口径（`QuotaStyle.tint`）：**≥50% 绿 / ≥20% 橙 / <20% 红**。
-/// 之所以不是「有没有低于预警线」这种二值判断：面板里 Grok 37% 画的是橙环，
-/// 菜单栏轮到 Grok 却显示绿色的话，同一个数字两处两个颜色，会被当成两个不同的东西。
-/// 预警线（`alertThreshold`）只负责**发系统通知**，不再参与配色。
-enum MenuBarStatus {
-    /// ≥50%
-    case normal
-    /// 20% ~ 50%
-    case warning
-    /// <20%，或服务端已熔断
-    case critical
-    /// 取不到数（凭据失效、网络不通、对方应用没开）
-    case error
-    /// 还没查到（首次刷新中）
-    case loading
+/// 一个账号的一次刷新结果。服务层和 AppState 用它解耦，便于用假服务测试。
+enum RefreshOutcome: Equatable {
+    case percent(remaining: Double?, limitReached: Bool,
+                 grok: GrokUsage? = nil, codex: CodexUsage? = nil, gemini: GeminiProUsage? = nil)
+    case deepSeek(DeepSeekBalancePayload)
+    case failure(message: String, suggestion: String? = nil,
+                 temporary: Bool = false, retryAfter: TimeInterval? = nil,
+                 requiresCredentialEdit: Bool = false, offline: Bool = false)
+    case skipped
+
+    var isSuccess: Bool {
+        if case .percent = self { return true }
+        if case .deepSeek = self { return true }
+        return false
+    }
+}
+
+enum RefreshSource: Equatable {
+    case automatic
+    case manual
+    case wake
+}
+
+enum RefreshTrigger: Equatable {
+    case automatic
+    case manual
+    case wake
+    case offlineRecovery
 }
 
 @MainActor
 final class AppState: ObservableObject {
 
-    @Published var accounts: [APIAccount] = []
+    @Published var accounts: [APIAccount] = [] {
+        didSet { recomputeMenuBarState() }
+    }
     @Published var balances: [UUID: AccountBalance] = [:]
     @Published var isRefreshing = false
+    /// 正在刷新中的账号集合。菜单栏的「部分未更新」靠它和逐账号状态判断。
+    @Published var refreshingAccountIDs: Set<UUID> = []
     @Published var lastRefresh: Date?
-    /// 「账号」页里高亮的那一行。
-    ///
-    /// 面板顶部原来有个「选择当前账号」的下拉，总览页跟着它走；总览改成按服务商
-    /// 一屏列出全部账号之后那个下拉就删了，所以这个值现在**只**用来在账号列表里做标记，
-    /// 不再影响总览显示什么。
-    @Published var selectedAccountID: UUID?
-    /// 预览用的临时 Key，只在内存里，保存时才进本地凭据文件
-    @Published var editingKeyDraft: String = ""
-    /// 凭据缺失或解不开、需要用户重新填入的账号
     @Published var accountsNeedingKey: Set<UUID> = []
-    /// 本机能不能读 Gemini Pro 额度。**有登录凭据就算**，不要求 Antigravity 在跑。
-    ///
-    /// 之所以做成 @Published 的状态而不是让界面每次自己去问：
-    /// 判断要读凭据文件 / 钥匙串，进程兜底还要起 `ps` 子进程并同步等待，
-    /// 而 SwiftUI 的 body 每次重绘都会执行 —— 直接在 body 里做等于每帧跑一遍，面板会卡到没法用。
     @Published var geminiAvailable = false
+    @Published var isOnline = true
+    @Published var migrationNotice: String?
+    @Published var migrationWarning: String?
+    enum StorageIssue: String, Identifiable {
+        case accounts = "账号列表"
+        case credentials = "凭据库"
+        var id: String { rawValue }
+        var consequence: String {
+            self == .accounts ? "账号列表将清空，需要重新添加账号。" : "已保存的密钥将清空，需要重新填写。"
+        }
+    }
+    @Published private(set) var storageIssue: StorageIssue?
+    @Published private(set) var recoveryHint: String?
 
-    /// 菜单栏轮播到第几家（对启用中的服务商取模）。
-    ///
-    /// 三家并排写成 `GR 37% · CX 20% · GP 85%` 太长了，菜单栏那一格会被挤掉别的图标。
-    /// 改成轮流显示一家，每家的颜色跟着**它自己**的额度状态走。
-    @Published var menuBarRotation: Int = 0
+    // MARK: 显示设置（UserDefaults 持久化）
+    @Published var menuBarMode: MenuBarMode = .smart
+    @Published var minimalStyle: MinimalStyle = .iconOnly
+    @Published var menuBarCarouselSeconds: Int = 5
+    @Published var menuBarSideBySideIDs: [UUID] = []
+    @Published var menuBarFixedAccountID: UUID?
+    @Published var menuBarShowsBalance: Bool = true
+    @Published var appearance: AppearanceMode = .system
+    @Published var providerOrder: [Provider] = Provider.allCases
+    @Published var refreshIntervalMinutes: Int = 5
+    @Published var alertCooldownEnabled: Bool = true
+    @Published var launchAtLogin: Bool = false
 
-    /// 不轮播时固定显示哪一家，存 `Provider.rawValue`；空串 = 用轮播顺序的第一家。
-    ///
-    /// 做成 `@Published` 而不是每次去读 UserDefaults：改了之后菜单栏要**立刻**换人，
-    /// 而 `MenuBarLabel` 只监听 `@Published` 的变化，直接读 UserDefaults 它不会重绘。
-    @Published var menuBarPinnedProviderRaw: String = ""
+    private let env: AppEnvironment
+    var environment: AppEnvironment { env }
+    private let defaults: UserDefaults
+    private let accountStore: AccountStore
+    private let credentials: CredentialStore
+    private let alertEngine: AlertEngine
+    private let demoMode: Bool
+    /// 测试可注入的服务结果；生产为 nil，走真实服务。
+    var testOutcomeProvider: (@Sendable (APIAccount) async -> RefreshOutcome)?
 
-    private static let pinnedProviderKey = "menuBarPinnedProvider"
-
-    private let accountStore = AccountStore()
-    private let credentials = CredentialStore.shared
-    private var timer: Timer?
-    /// 菜单栏轮播的定时器，和刷新定时器分开 —— 两者周期不同（刷新按分钟，轮播按秒）
+    private var refreshTimer: Timer?
+    private var lastBackoffCleanup: Date = .distantPast
     private var rotationTimer: Timer?
+    @Published private var menuBarRotation: Int = 0
+    private var inFlightGenerations: [UUID: Int] = [:]
+    private var backoffUntil: [UUID: Date] = [:]
+    private var lastAttemptAt: [UUID: Date] = [:]
+    private var consecutiveTemporaryFailures: [UUID: Int] = [:]
+    private let minimumTemporaryBackoff: TimeInterval = 30
+    private let defaultRateLimitCooldown: TimeInterval = 60
+    /// 服务端明确限流的截止时间（Retry-After）。与本地退避分离，所有触发源均遵守且联网恢复不清空。
+    private var rateLimitedUntil: [UUID: Date] = [:]
+    /// 测试/模拟时钟；生产为 nil。
+    var currentDateProvider: (() -> Date)?
+    private var refreshTasks: [UUID: Task<Void, Never>] = [:]
+    private var accountGenerations: [UUID: Int] = [:]
+    private var requestCount: Int = 0
+    private var rotationTimerCount: Int = 0
+    private var isTerminating = false
+    private var observers: [NSObjectProtocol] = []
+    /// 仅缓存必要的显示字段，不缓存 token。刷新或账号变化时失效。
+    private var codexAuthSummaryCache: [UUID: CodexAuthSummary] = [:]
+    private var codexAuthSummaryCheckedAt: [UUID: Date] = [:]
+    private var migrationFailed = false
+    var blockedByMigrationFailure: Bool { migrationFailed || storageIssue != nil }
 
-    /// Grok 账号的默认预警线（剩余百分比）
     static let defaultThreshold: Double = 20
+    private let backoffInterval: TimeInterval = 15 * 60
 
-    init() {
-        accounts = accountStore.load()
-        menuBarPinnedProviderRaw = UserDefaults.standard.string(forKey: Self.pinnedProviderKey) ?? ""
-        seedLocalAccountsIfNeeded()
-        selectedAccountID = accounts.first?.id
-        refreshAccountsNeedingKey()
+    init(environment: AppEnvironment = .current) {
+        self.env = environment
+        self.defaults = environment.defaults
+        self.demoMode = environment.isDemo || environment.isTest
+        if environment.isTest || environment.isDemo {
+            AppPaths.overrideDirectoryForTesting(environment.dataDirectory)
+        }
+        self.alertEngine = AlertEngine(disabled: environment.disableNotifications, defaults: environment.defaults)
+        let store = AccountStore()
+        self.accountStore = store
+        let creds = CredentialStore.shared
+        self.credentials = creds
 
-        Task { @MainActor in
-            // 探测 Antigravity 要起进程，放在这里而不是 init 里同步做，避免拖慢启动
-            await refreshGeminiAvailability()
-            seedLocalGeminiIfNeeded()
-            logStartup()
-            await refreshAll()
-            if await migrateLegacyCredentialsIfNeeded() {
-                await refreshAll()      // 迁移到了新凭据，再刷一次
+        loadSettings()
+        let loadResult = store.load()
+        accounts = loadResult.accounts
+        if loadResult.preservedUnknownCount > 0 {
+            migrationWarning = "有 \(loadResult.preservedUnknownCount) 条无法识别的账号记录已原样保留，未删除。"
+        }
+        sortAccountsIfNeeded()
+
+        if store.isBlockedForWrite || creds.isBlockedForWrite {
+            storageIssue = store.isBlockedForWrite ? .accounts : .credentials
+        } else if environment.isTest {
+            accountsNeedingKey = []
+        } else if environment.isDemo {
+            seedDemoDataIfNeeded()
+        } else {
+            performUpgradeIfNeeded(store: store)
+            if !environment.skipLocalImport, !blockedByMigrationFailure {
+                seedLocalAccountsIfNeeded()
+                refreshAccountsNeedingKey()
             }
         }
+        recomputeMenuBarState()
         restartTimer()
-        restartRotationTimer()
+        installObservers()
+        if !demoMode && !environment.isTest && !environment.disableNetwork && !environment.skipLocalImport && !blockedByMigrationFailure {
+            Task { @MainActor [weak self] in
+                await self?.bootstrap()
+            }
+        } else if environment.isDemo {
+            seedDemoBalancesIfNeeded()
+        }
     }
 
-    /// 启动时留一条痕迹。「额度取不到」这类问题第一步就是看这里：
-    /// 账号数对不对、有几个凭据需要重填、密钥是绑机器的还是存文件的。
-    private func logStartup() {
-        DebugLog.write("启动 \(AppVersion.display)：账号 \(accounts.count) 个（Grok \(grokAccounts.count)"
-                       + " / Codex \(codexAccounts.count) / Gemini \(geminiAccounts.count)），"
-                       + "需重填凭据 \(accountsNeedingKey.count) 个，\(credentials.bindingDescription)")
+    /// 默认只重新读取，只有来自确认对话框的调用才允许尝试重建。
+    func repairStorage(_ issue: StorageIssue, rebuild: Bool = false) {
+        guard storageIssue == issue else { return }
+        recoveryHint = nil
+        let success: Bool
+        switch issue {
+        case .accounts:
+            if rebuild && !accountStore.recoverWithValidAccounts([]) {
+                success = false
+            } else {
+                let loaded = accountStore.load()
+                success = loaded.rawData != nil && !accountStore.isBlockedForWrite
+                if success {
+                    accounts = loaded.accounts
+                    sortAccountsIfNeeded()
+                    migrationWarning = loaded.preservedUnknownCount == 0 ? nil :
+                        "有 \(loaded.preservedUnknownCount) 条无法识别的账号记录已原样保留。"
+                }
+            }
+        case .credentials:
+            success = rebuild ? credentials.recoverCorruptedStore() : credentials.reloadAfterRepair()
+        }
+        guard success else {
+            recoveryHint = "未能完成恢复。请检查文件权限或还原备份，再重新读取。"
+            return
+        }
+        storageIssue = credentials.isBlockedForWrite ? .credentials : nil
+        guard !blockedByMigrationFailure else { return }
+        if !env.isTest && !env.isDemo {
+            performUpgradeIfNeeded(store: accountStore)
+            guard !blockedByMigrationFailure else { return }
+        }
+        refreshAccountsNeedingKey()
+        recomputeMenuBarState()
+        restartTimer()
+        migrationNotice = rebuild ? "已备份旧文件并重建\(issue.rawValue)。" : "已重新读取\(issue.rawValue)。"
     }
 
-    /// 重新判断本机能不能读 Gemini Pro 额度。
-    ///
-    /// 判断口径是「**有没有可用的登录凭据**」，不是「Antigravity 进程在不在跑」——
-    /// 额度走的是云端接口，关掉桌面版、只开着 CLI 或 Gemini 桌面版照样能读。
-    /// 进程检查只作兜底（万一凭据读不到、但 language_server 正好在跑）。
-    ///
-    /// 结果只在真的变了的时候才写回，免得每次自动刷新都无谓地触发一轮界面重绘。
+    // MARK: - 启动与升级
+
+    private func bootstrap() async {
+        await refreshGeminiAvailability()
+        seedLocalGeminiIfNeeded()
+        await refreshAll(source: .automatic)
+    }
+
+    private func performUpgradeIfNeeded(store: AccountStore) {
+        let version = defaults.integer(forKey: "quotaMigrationVersion")
+        if version < 3 {
+            let backup = store.backupBeforeMigration(defaults: defaults,
+                                                     credentialFiles: [AppPaths.file("credentials.json"),
+                                                                       AppPaths.file("credentials.vault.json")])
+            guard backup != nil else {
+                migrationWarning = "升级前备份失败，已保留原数据，未写入新格式。"
+                migrationFailed = true
+                return
+            }
+            DebugLog.write(.migrationBackupCreated)
+            // 旧设置优先：只有从未写过新键时才从旧版设置映射。
+            if defaults.object(forKey: "menuBarMode") == nil {
+                let oldRotate = defaults.integer(forKey: "menuBarRotateSeconds")
+                if defaults.object(forKey: "menuBarRotateSeconds") != nil, oldRotate > 0 {
+                    menuBarMode = .carousel
+                    menuBarCarouselSeconds = oldRotate
+                } else if let pinned = defaults.string(forKey: "menuBarPinnedProvider"), !pinned.isEmpty {
+                    menuBarMode = .fixed
+                    if let first = accounts.first(where: { $0.provider.rawValue == pinned }) {
+                        menuBarFixedAccountID = first.id
+                    }
+                }
+                if defaults.object(forKey: "menuBarShowsBalance") != nil {
+                    menuBarShowsBalance = defaults.bool(forKey: "menuBarShowsBalance")
+                }
+            }
+            let oldDefault = defaults.double(forKey: "defaultAlertThreshold")
+            if oldDefault > 0, defaults.object(forKey: "quotaDefaultThresholdMigrated") == nil {
+                defaults.set(oldDefault, forKey: "quotaDefaultThresholdMigrated")
+            }
+            for index in accounts.indices where accounts[index].provider == .deepseek {
+                if accounts[index].credentialKindRaw == nil { accounts[index].credentialKind = .apiKey }
+                if case .found = credentials.lookup(for: accounts[index].id) { continue }
+                accountsNeedingKey.insert(accounts[index].id)
+            }
+            if let savedOrder = defaults.array(forKey: "providerOrder") as? [String] {
+                let parsed = savedOrder.compactMap(Provider.init(rawValue:))
+                if Set(parsed) == Set(Provider.allCases) { providerOrder = parsed }
+            }
+            if !accounts.isEmpty {
+                guard accountStore.save(accounts) else {
+                    migrationWarning = "账号迁移写入校验失败，已保留备份，未标记完成。"
+                    DebugLog.write(.migrationWriteFailed)
+                    migrationFailed = true
+                    return
+                }
+            }
+            // 先保存并验证新键，确认回读一致后再写迁移标志。
+            persistSettings()
+            guard defaults.string(forKey: "menuBarMode") == menuBarMode.rawValue,
+                  defaults.string(forKey: "menuBarFixedAccountID") == (menuBarFixedAccountID?.uuidString ?? ""),
+                  defaults.integer(forKey: "menuBarCarouselSeconds") == menuBarCarouselSeconds else {
+                migrationWarning = "偏好迁移写入校验失败，已保留备份，未标记完成。"
+                migrationFailed = true
+                return
+            }
+            defaults.set(3, forKey: "quotaMigrationVersion")
+            DebugLog.write(.migrationCompleted)
+            if !defaults.bool(forKey: "quotaRenameNoticeShown") {
+                migrationNotice = "Token查询 已更名为 Quota，账号和设置已保留"
+                defaults.set(true, forKey: "quotaRenameNoticeShown")
+            }
+        } else if defaults.object(forKey: "menuBarMode") == nil {
+            // 已运行 3.0 且迁移标志已写、新偏好缺失的用户：补齐一次默认，不覆盖主动选择。
+            let oldRotate = defaults.integer(forKey: "menuBarRotateSeconds")
+            if defaults.object(forKey: "menuBarRotateSeconds") != nil, oldRotate > 0 {
+                menuBarMode = .carousel
+                menuBarCarouselSeconds = oldRotate
+            } else if let pinned = defaults.string(forKey: "menuBarPinnedProvider"), !pinned.isEmpty {
+                menuBarMode = .fixed
+                if let first = accounts.first(where: { $0.provider.rawValue == pinned }) {
+                    menuBarFixedAccountID = first.id
+                }
+            }
+            persistSettings()
+        }
+    }
+
+    /// 测试专用：在当前隔离环境执行升级迁移。
+    func runMigrationForTesting() { performUpgradeIfNeeded(store: accountStore) }
+
+    private func seedLocalAccountsIfNeeded() {
+        if !defaults.bool(forKey: "grokAutoSeedDone") {
+            defaults.set(true, forKey: "grokAutoSeedDone")
+            if !accounts.contains(where: { $0.provider == .grok }), GrokAuthStore.hasDefaultCredential {
+                var account = APIAccount(name: "Grok（本机）", provider: .grok, alertThreshold: Self.defaultThreshold)
+                account.credentialKind = .authFile
+                account.sortOrder = nextSortOrder()
+                accounts.append(account)
+                accountStore.save(accounts)
+            }
+        }
+        if !defaults.bool(forKey: "codexAutoSeedDone") {
+            defaults.set(true, forKey: "codexAutoSeedDone")
+            if !accounts.contains(where: { $0.provider == .codex }), CodexAuthStore.hasDefaultCredential {
+                var account = APIAccount(name: "Codex（本机）", provider: .codex, alertThreshold: Self.defaultThreshold)
+                account.credentialKind = .authFile
+                account.sortOrder = nextSortOrder()
+                accounts.append(account)
+                accountStore.save(accounts)
+            }
+        }
+    }
+
+    private func seedLocalGeminiIfNeeded() {
+        guard !defaults.bool(forKey: "geminiAutoSeedDone") else { return }
+        guard !accounts.contains(where: { $0.provider == .gemini }) else {
+            defaults.set(true, forKey: "geminiAutoSeedDone")
+            return
+        }
+        guard geminiAvailable else { return }
+        defaults.set(true, forKey: "geminiAutoSeedDone")
+        let account = APIAccount(name: "Gemini Pro", provider: .gemini, alertThreshold: Self.defaultThreshold)
+        accounts.append(account)
+        accountStore.save(accounts)
+    }
+
     func refreshGeminiAvailability() async {
+        guard !env.isDemo && !env.isTest && !env.disableNetwork && !blockedByMigrationFailure else {
+            geminiAvailable = false
+            return
+        }
         let available = await Task.detached(priority: .utility) {
             GeminiOAuth.hasCredentials || AntigravityProbe.isRunning
         }.value
         if geminiAvailable != available { geminiAvailable = available }
     }
 
-    // MARK: - 首次运行自动导入本机服务
+    // MARK: - 演示数据（M0/M1 预览用，绝不读取真实账号或网络）
 
-    /// 本机装了哪个 CLI 就自动把哪个收进账号列表。
-    /// 只跑一次（UserDefaults 打标记），删掉之后不会再自己冒出来。
-    private func seedLocalAccountsIfNeeded() {
-        let defaults = UserDefaults.standard
-
-        if !defaults.bool(forKey: "grokAutoSeedDone") {
-            defaults.set(true, forKey: "grokAutoSeedDone")
-            if !accounts.contains(where: { $0.provider == .grok }) {
-                if GrokAuthStore.hasDefaultCredential {
-                    var account = APIAccount(name: "Grok（本机）",
-                                             provider: .grok,
-                                             alertThreshold: Self.defaultThreshold)
-                    account.credentialKind = .authFile
-                    accounts.append(account)
-                    accountStore.save(accounts)
-                    DebugLog.write("Grok 自动导入：已把 ~/.grok/auth.json 加入账号列表")
-                } else {
-                    DebugLog.write("Grok 自动导入：本机没有可读的 auth.json，跳过")
-                }
-            }
+    private func seedDemoDataIfNeeded() {
+        let variant = demoVariant()
+        if variant == "empty" { return }
+        guard accounts.isEmpty else { return }
+        func add(_ name: String, _ provider: Provider, _ short: String) -> APIAccount {
+            var account = APIAccount(name: name, provider: provider, alertThreshold: 20)
+            account.shortName = short
+            account.sortOrder = nextSortOrder()
+            if provider == .deepseek { account.credentialKind = .apiKey; account.keySuffix = "DEMO" }
+            accounts.append(account)
+            return account
         }
+        if variant == "one" {
+            _ = add("Codex 主力", .codex, "CX")
+            _ = accountStore.save(accounts)
+            return
+        }
+        if variant == "three" {
+            _ = add("Codex 主力", .codex, "CX")
+            _ = add("Gemini Pro", .gemini, "GP")
+            _ = add("Grok 本机", .grok, "GR")
+            _ = accountStore.save(accounts)
+            return
+        }
+        _ = add("Codex 主力", .codex, "CX")
+        _ = add("Gemini Pro", .gemini, "GP")
+        _ = add("Grok 本机", .grok, "GR")
+        _ = add("DeepSeek API", .deepseek, "DS")
+        if variant == "multi" {
+            _ = add("Codex 备用账号（公司）", .codex, "C2")
+            _ = add("DeepSeek 海外 USD", .deepseek, "DS2")
+        }
+        _ = accountStore.save(accounts)
+    }
 
-        if !defaults.bool(forKey: "codexAutoSeedDone") {
-            defaults.set(true, forKey: "codexAutoSeedDone")
-            if !accounts.contains(where: { $0.provider == .codex }) {
-                if CodexAuthStore.hasDefaultCredential {
-                    var account = APIAccount(name: "Codex（本机）",
-                                             provider: .codex,
-                                             alertThreshold: Self.defaultThreshold)
-                    account.credentialKind = .authFile
-                    accounts.append(account)
-                    accountStore.save(accounts)
-                    DebugLog.write("Codex 自动导入：已把 ~/.codex/auth.json 加入账号列表")
-                } else {
-                    DebugLog.write("Codex 自动导入：本机没有可读的 auth.json，跳过")
+    private func seedDemoBalancesIfNeeded() {
+        let now = Date()
+        let variant = demoVariant()
+        for (index, account) in accounts.enumerated() where balances[account.id] == nil {
+            if variant == "states" {
+                switch index {
+                case 0:
+                    var b = demoBalance(account, windows: [(0, 5 * 3600, now.addingTimeInterval(3_600)), (100, 7 * 86400, now.addingTimeInterval(4 * 86400))], plan: "plus")
+                    b.isLimitReached = true
+                    balances[account.id] = b
+                case 1:
+                    var b = AccountBalance(accountID: account.id, updatedAt: now, successAt: now.addingTimeInterval(-1800), remainingPercent: 45)
+                    b.errorMessage = "离线"
+                    balances[account.id] = b
+                case 2:
+                    var b = AccountBalance(accountID: account.id, updatedAt: now, successAt: now.addingTimeInterval(-600), remainingPercent: 82)
+                    b.errorMessage = "请求超时"
+                    balances[account.id] = b
+                default:
+                    var b = AccountBalance(accountID: account.id, updatedAt: now, successAt: now.addingTimeInterval(-300))
+                    b.errorMessage = "API Key 无效或已失效"
+                    balances[account.id] = b
                 }
+                continue
+            }
+            if variant == "multi" && index >= 4 {
+                if account.provider == .codex {
+                    balances[account.id] = demoBalance(account, windows: [(4, 5 * 3600, now.addingTimeInterval(2_000)), (30, 7 * 86400, now.addingTimeInterval(2 * 86400))], plan: "plus")
+                } else {
+                    var balance = AccountBalance(accountID: account.id, updatedAt: now, successAt: now)
+                    balance.deepSeek = DeepSeekBalancePayload(isAvailable: true, balanceInfos: [
+                        DeepSeekBalanceInfo(currency: "USD", totalBalance: Decimal(string: "1.20")!, grantedBalance: Decimal(string: "0.20")!, toppedUpBalance: Decimal(string: "1.00")!)
+                    ])
+                    balances[account.id] = balance
+                }
+                continue
+            }
+            switch account.provider {
+            case .codex:
+                balances[account.id] = demoBalance(account, windows: [(18, 5 * 3600, now.addingTimeInterval(5_000)), (63, 7 * 86400, now.addingTimeInterval(3 * 86400))], plan: "plus")
+            case .gemini:
+                balances[account.id] = demoBalance(account, windows: [(82, 5 * 3600, now.addingTimeInterval(11_000)), (54, 7 * 86400, now.addingTimeInterval(4 * 86400))], plan: "pro")
+            case .grok:
+                balances[account.id] = demoBalance(account, windows: [(71, 7 * 86400, now.addingTimeInterval(5 * 86400))], plan: "supergrok")
+            case .deepseek:
+                var balance = AccountBalance(accountID: account.id, updatedAt: now, successAt: now)
+                balance.deepSeek = DeepSeekBalancePayload(isAvailable: true, balanceInfos: [
+                    DeepSeekBalanceInfo(currency: "CNY", totalBalance: Decimal(string: "86.52")!, grantedBalance: Decimal(string: "6.52")!, toppedUpBalance: Decimal(string: "80.00")!)
+                ])
+                balances[account.id] = balance
             }
         }
     }
 
-    /// 若本机运行着 Antigravity，自动把 Gemini Pro 加入账号列表
-    private func seedLocalGeminiIfNeeded() {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "geminiAutoSeedDone") else { return }
-
-        guard !accounts.contains(where: { $0.provider == .gemini }) else {
-            defaults.set(true, forKey: "geminiAutoSeedDone")
-            return
+    private func demoBalance(_ account: APIAccount, windows: [(Double, Double, Date)], plan: String) -> AccountBalance {
+        let now = Date()
+        var balance = AccountBalance(accountID: account.id, updatedAt: now, successAt: now)
+        balance.remainingPercent = windows.map(\.0).min()
+        switch account.provider {
+        case .codex:
+            let primary = CodexRateWindow(usedPercent: 100 - windows[0].0, windowSeconds: windows[0].1, resetsAt: windows[0].2)
+            let secondary = CodexRateWindow(usedPercent: 100 - windows[1].0, windowSeconds: windows[1].1, resetsAt: windows[1].2)
+            balance.codexUsage = CodexUsage(planType: plan, primary: primary, secondary: secondary, credits: nil, limitReached: false, fetchedAt: now)
+        case .gemini:
+            let primary = GeminiRateWindow(usedPercent: 100 - windows[0].0, windowSeconds: windows[0].1, windowRaw: "5h", resetsAt: windows[0].2)
+            let secondary = GeminiRateWindow(usedPercent: 100 - windows[1].0, windowSeconds: windows[1].1, windowRaw: "weekly", resetsAt: windows[1].2)
+            balance.geminiUsage = GeminiProUsage(primary: primary, secondary: secondary, limitReached: false, fetchedAt: now)
+        case .grok:
+            let window = GrokRateWindow(usedPercent: 100 - windows[0].0, windowSeconds: windows[0].1, startsAt: nil, resetsAt: windows[0].2)
+            balance.grokUsage = GrokUsage(windows: [window], products: [GrokProductUsage(id: 1, usedPercent: 10), GrokProductUsage(id: 2, usedPercent: 25)], limitReached: false, fetchedAt: now)
+        case .deepseek:
+            break
         }
-        guard geminiAvailable else {
-            DebugLog.write("Gemini 自动导入：本机未检测到 Antigravity，跳过")
-            return
-        }
+        return balance
+    }
 
-        defaults.set(true, forKey: "geminiAutoSeedDone")
-        let account = APIAccount(name: "Gemini Pro",
-                                 provider: .gemini,
-                                 alertThreshold: Self.defaultThreshold)
-        accounts.append(account)
-        accountStore.save(accounts)
-        DebugLog.write("Gemini 自动导入：已把 Gemini Pro 加入账号列表")
+    // MARK: - 设置持久化
+
+    private func now() -> Date { currentDateProvider?() ?? Date() }
+
+    private func loadSettings() {
+        if let raw = defaults.string(forKey: "menuBarMode"), let mode = MenuBarMode(rawValue: raw) { menuBarMode = mode }
+        if let raw = defaults.string(forKey: "minimalStyle"), let style = MinimalStyle(rawValue: raw) { minimalStyle = style }
+        let carousel = defaults.integer(forKey: "menuBarCarouselSeconds")
+        if carousel > 0 { menuBarCarouselSeconds = carousel }
+        if let ids = defaults.stringArray(forKey: "menuBarSideBySideIDs") { menuBarSideBySideIDs = ids.compactMap(UUID.init(uuidString:)) }
+        if let id = defaults.string(forKey: "menuBarFixedAccountID") { menuBarFixedAccountID = UUID(uuidString: id) }
+        if defaults.object(forKey: "menuBarShowsBalance") != nil { menuBarShowsBalance = defaults.bool(forKey: "menuBarShowsBalance") }
+        if let raw = defaults.string(forKey: "appearance"), let value = AppearanceMode(rawValue: raw) { appearance = value }
+        if let raw = defaults.array(forKey: "providerOrder") as? [String] {
+            let parsed = raw.compactMap(Provider.init(rawValue:))
+            if Set(parsed) == Set(Provider.allCases) { providerOrder = parsed }
+        }
+        let interval = defaults.integer(forKey: "refreshIntervalMinutes")
+        if interval > 0 { refreshIntervalMinutes = interval }
+        if defaults.object(forKey: "alertCooldownEnabled") != nil { alertCooldownEnabled = defaults.bool(forKey: "alertCooldownEnabled") }
+        if defaults.object(forKey: "launchAtLogin") != nil { launchAtLogin = defaults.bool(forKey: "launchAtLogin") }
+    }
+
+    func persistSettings() {
+        defaults.set(menuBarMode.rawValue, forKey: "menuBarMode")
+        defaults.set(minimalStyle.rawValue, forKey: "minimalStyle")
+        defaults.set(menuBarCarouselSeconds, forKey: "menuBarCarouselSeconds")
+        defaults.set(menuBarSideBySideIDs.map(\.uuidString), forKey: "menuBarSideBySideIDs")
+        defaults.set(menuBarFixedAccountID?.uuidString ?? "", forKey: "menuBarFixedAccountID")
+        defaults.set(menuBarShowsBalance, forKey: "menuBarShowsBalance")
+        defaults.set(appearance.rawValue, forKey: "appearance")
+        defaults.set(providerOrder.map(\.rawValue), forKey: "providerOrder")
+        defaults.set(refreshIntervalMinutes, forKey: "refreshIntervalMinutes")
+        defaults.set(alertCooldownEnabled, forKey: "alertCooldownEnabled")
+        defaults.set(launchAtLogin, forKey: "launchAtLogin")
+        restartTimer()
+        recomputeMenuBarState()
+    }
+
+    func setMenuBarMode(_ mode: MenuBarMode) {
+        menuBarMode = mode
+        persistSettings()
     }
 
     // MARK: - 定时刷新
 
-    var refreshIntervalMinutes: Int {
-        let v = UserDefaults.standard.integer(forKey: "refreshIntervalMinutes")
-        return v > 0 ? v : 5
-    }
+    /// 按最近到期时间调度下一次自动刷新，避免固定周期错过刚过期的账号。
+    var hasRefreshTimer: Bool { refreshTimer?.isValid == true }
 
     func restartTimer() {
-        timer?.invalidate()
-        let interval = TimeInterval(refreshIntervalMinutes * 60)
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAll() }
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        guard !env.isTest, !env.isDemo, !blockedByMigrationFailure,
+              !env.disableNetwork, !isTerminating, isOnline, !enabledAccounts.isEmpty else { return }
+        let period = TimeInterval(max(60, refreshIntervalMinutes * 60))
+        let delay = nextRefreshDelay(period: period)
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.refreshAll(source: .automatic)
+                self.restartTimer()
+            }
         }
+        refreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    // MARK: - 菜单栏轮播
-
-    /// 轮播间隔（秒）。0 = 不轮播，只显示最紧张的那一家。
-    /// UserDefaults 里没有这个键时给 5 秒 —— `integer(forKey:)` 读不到键会返回 0，
-    /// 那会跟「用户主动选了不轮播」混起来，所以要先判键在不在。
-    var menuBarRotateSeconds: Int {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: "menuBarRotateSeconds") != nil else { return 5 }
-        return defaults.integer(forKey: "menuBarRotateSeconds")
+    func nextRefreshDelay(period: TimeInterval) -> TimeInterval {
+        let now = now()
+        var earliest = now.addingTimeInterval(period)
+        for account in accounts where account.isEnabled {
+            if let until = rateLimitedUntil[account.id], until > now {
+                earliest = min(earliest, until)
+                continue
+            }
+            if let until = backoffUntil[account.id], until > now {
+                earliest = min(earliest, until)
+                continue
+            }
+            if inFlightGenerations[account.id] == accountGenerations[account.id, default: 0],
+               let attempted = lastAttemptAt[account.id] {
+                earliest = min(earliest, attempted.addingTimeInterval(period))
+            } else if balances[account.id]?.errorMessage != nil {
+                earliest = now
+            } else if let successAt = balances[account.id]?.successAt {
+                // 按成功完成时间或上次尝试时间中较晚者判定到期，避免刚失败就立刻重试。
+                let anchor = max(successAt, lastAttemptAt[account.id] ?? .distantPast)
+                earliest = min(earliest, anchor.addingTimeInterval(period))
+            } else if let attempted = lastAttemptAt[account.id] {
+                earliest = min(earliest, attempted.addingTimeInterval(max(period, minimumTemporaryBackoff)))
+            } else {
+                earliest = now
+            }
+        }
+        return max(0.5, earliest.timeIntervalSince(now))
     }
 
+    /// 轮播定时器只在轮播模式且候选数大于一时存在。
     func restartRotationTimer() {
         rotationTimer?.invalidate()
         rotationTimer = nil
+        rotationTimerCount = 0
         menuBarRotation = 0
+        guard menuBarMode == .carousel, !env.isTest else { return }
+        let candidates = menuBarCandidates
+        guard candidates.count > 1 else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(max(3, menuBarCarouselSeconds)), repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let count = self.menuBarCandidates.count
+                guard count > 1 else { self.restartRotationTimer(); return }
+                self.menuBarRotation = (self.menuBarRotation + 1) % count
+            }
+        }
+        rotationTimer = timer
+        rotationTimerCount = 1
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
-        let seconds = menuBarRotateSeconds
-        guard seconds > 0 else { return }
-        rotationTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds),
-                                             repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.advanceMenuBarRotation() }
+    var activeRotationTimerCount: Int { rotationTimerCount }
+
+    private func installObservers() {
+        guard !env.isTest, !env.isDemo else { return }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.handleBecameActive() }
+        })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.refreshAll(source: .wake) }
+        })
+        let path = NSNotification.Name("NSProcessInfoPowerStateDidChange")
+        observers.append(center.addObserver(forName: path, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.handlePowerStateChange() }
+        })
+        // 网络恢复：NWPathMonitor 在主线程之外回报，避免为它增加常驻 timer。
+        NetworkMonitor.shared.start { [weak self] online in
+            Task { @MainActor in self?.setOnline(online) }
         }
     }
 
-    private func advanceMenuBarRotation() {
-        // 只有一家（或一家都没启用）时没必要轮播，省掉无谓的重绘
-        let count = menuBarProviders.count
-        guard count > 1 else {
-            if menuBarRotation != 0 { menuBarRotation = 0 }
+    private func handleBecameActive() {
+        if env.isDemo || env.isTest { return }
+        refreshIfDue()
+    }
+
+    private func handlePowerStateChange() {
+        if env.isDemo || env.isTest { return }
+        // 低电量模式只影响轮播动画；请求调度不因此改变，避免把低电量误判成离线。
+    }
+
+    func setOnline(_ online: Bool) {
+        guard isOnline != online else { return }
+        isOnline = online
+        if online {
+            backoffUntil.removeAll() // 服务端限流截止时间是全局约束，联网恢复不清空
+            restartTimer()
+            Task { @MainActor [weak self] in await self?.refreshAll(source: .automatic) }
+        } else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+        }
+    }
+
+    private func refreshIfDue() {
+        let now = now()
+        let due = accounts.contains { account in
+            guard account.isEnabled else { return false }
+            guard let balance = balances[account.id], let successAt = balance.successAt else { return true }
+            return now.timeIntervalSince(successAt) >= TimeInterval(refreshIntervalMinutes * 60)
+        }
+        if due, isOnline { Task { @MainActor in await refreshAll(source: .automatic) } }
+    }
+
+    // MARK: - 刷新调度
+
+    func refreshAll(source: RefreshSource = .automatic) async {
+        guard !blockedByMigrationFailure else { return }
+        if env.disableNetwork && testOutcomeProvider == nil { return }
+        guard !env.isTest || source == .manual || testOutcomeProvider != nil else { return }
+        guard isOnline || source == .manual else { return }
+        let eligible = accounts.filter { $0.isEnabled }
+        guard !eligible.isEmpty else { return }
+        if source == .automatic || source == .wake {
+            let now = now()
+            let due = eligible.filter { account in
+                if let until = rateLimitedUntil[account.id], until > now { return false }
+                if source == .automatic, let until = backoffUntil[account.id], until > now { return false }
+                guard let balance = balances[account.id], balance.errorMessage == nil,
+                      let successAt = balance.successAt else { return true }
+                return now.timeIntervalSince(successAt) >= TimeInterval(refreshIntervalMinutes * 60)
+            }
+            guard !due.isEmpty else { return }
+            isRefreshing = true
+            defer { isRefreshing = false }
+            await withTaskGroup(of: Void.self) { group in
+                for account in due {
+                    group.addTask { @MainActor [weak self] in
+                        await self?.refresh(account, source: source)
+                    }
+                }
+            }
             return
         }
-        menuBarRotation = (menuBarRotation + 1) % count
-    }
-
-    // MARK: - 刷新
-
-    func refreshAll() async {
-        guard !isRefreshing else { return }
         isRefreshing = true
-        defer {
-            isRefreshing = false
-            lastRefresh = Date()
-        }
-
-        // 顺手更新一次 Antigravity 的存在性：用户可能是刷新的同时才把 Antigravity 打开，
-        // 总览里的「导入本机 Gemini Pro」入口要跟着出现。
-        await refreshGeminiAvailability()
-
+        defer { isRefreshing = false }
         await withTaskGroup(of: Void.self) { group in
-            for account in accounts where account.isEnabled {
-                group.addTask { @MainActor in
-                    await self.refresh(account)
+            for account in eligible {
+                group.addTask { @MainActor [weak self] in
+                    await self?.refresh(account, source: source)
                 }
             }
         }
     }
 
-    /// 请求失败后的退避截止时间。
-    ///
-    /// 服务端不可达时（国内直连 chatgpt.com / grok.com 就是这种情况），
-    /// 每 5 分钟的自动刷新都会失败，debug.log 会被刷满、还白白发请求。
-    /// 失败后安静 15 分钟，手动刷新不受限制。
-    private var backoffUntil: [UUID: Date] = [:]
-    private let backoffInterval: TimeInterval = 15 * 60
+    /// 单个账号刷新。同一账号并发只发一次；手动/唤醒绕过本地退避，遵守服务器限流。
+    @discardableResult
+    func refresh(_ account: APIAccount, source: RefreshSource = .manual) async -> Bool {
+        guard !blockedByMigrationFailure, account.isEnabled else { return false }
+        if env.disableNetwork && testOutcomeProvider == nil { return false }
+        if env.isTest && !demoMode && testOutcomeProvider == nil { return false }
+        guard let current = accounts.first(where: { $0.id == account.id }), current.isEnabled else { return false }
+        if !isOnline && source == .automatic { return false }
+        let now = now()
+        if let until = rateLimitedUntil[current.id], until > now { return false }
+        if source == .automatic, let until = backoffUntil[current.id], until > now { return false }
+        let generation = accountGenerations[current.id, default: 0]
+        if inFlightGenerations[current.id] == generation { return false }
 
-    func refresh(_ account: APIAccount, force: Bool = false) async {
-        if !force, let until = backoffUntil[account.id], until > Date() { return }
+        lastAttemptAt[current.id] = now
+        inFlightGenerations[current.id] = generation
+        refreshingAccountIDs.insert(current.id)
+        defer {
+            // 只清理本次代数；若已换 Key 且新请求在途，不误删新请求的状态。
+            if inFlightGenerations[current.id] == generation {
+                inFlightGenerations[current.id] = nil
+                refreshingAccountIDs.remove(current.id)
+            }
+            refreshTasks[current.id] = nil
+        }
+        let outcome: RefreshOutcome
+        if env.isDemo {
+            outcome = demoOutcome(for: current)
+            try? await Task.sleep(for: .milliseconds(150))
+        } else if let provider = testOutcomeProvider {
+            outcome = await provider(current)
+        } else {
+            outcome = await fetchOutcome(for: current)
+        }
 
+        // 停用、删除或改 Key 后丢弃旧响应。
+        guard accounts.contains(where: { $0.id == current.id && $0.isEnabled }),
+              accountGenerations[current.id, default: 0] == generation else { return false }
+        requestCount += 1
+        apply(outcome, for: current)
+        if !env.isTest, !env.isDemo { restartTimer() }
+        return outcome.isSuccess
+    }
+
+    private func demoVariant() -> String {
+        ProcessInfo.processInfo.environment["QUOTA_DEMO_VARIANT"]
+            ?? (Bundle.main.object(forInfoDictionaryKey: "QuotaDemoVariant") as? String)
+            ?? ""
+    }
+
+    private func demoOutcome(for account: APIAccount) -> RefreshOutcome {
+        guard let balance = balances[account.id] else { return .failure(message: "演示数据缺失") }
+        if account.provider == .deepseek, let payload = balance.deepSeek { return .deepSeek(payload) }
+        return .percent(remaining: balance.remainingPercent,
+                        limitReached: balance.isLimitReached,
+                        grok: balance.grokUsage, codex: balance.codexUsage, gemini: balance.geminiUsage)
+    }
+
+    private func fetchOutcome(for account: APIAccount) async -> RefreshOutcome {
+        // 演示/测试绝不进入真实服务层；即使外部调用 refresh 也只返回模拟结果。
+        if env.isDemo || env.isTest || env.disableNetwork {
+            if let provider = testOutcomeProvider { return await provider(account) }
+            return .failure(message: "模拟模式已阻止真实请求")
+        }
         switch account.provider {
-        case .grok:   await refreshGrok(account)
-        case .codex:  await refreshCodex(account)
-        case .gemini: await refreshGemini(account)
+        case .deepseek:
+            guard case .found(let key) = credentials.lookup(for: account.id), !key.isEmpty else {
+                return .failure(message: "未设置 API Key", suggestion: "请在账号设置里填写 DeepSeek 官方 API Key。", requiresCredentialEdit: true)
+            }
+            do {
+                let payload = try await DeepSeekBalanceService.shared.fetch(apiKey: key)
+                return .deepSeek(payload)
+            } catch let error as DeepSeekError {
+                return .failure(message: error.errorDescription ?? "读取失败",
+                                suggestion: error.suggestion,
+                                temporary: error.isTemporary,
+                                retryAfter: error.retryAfter,
+                                requiresCredentialEdit: error.requiresCredentialEdit,
+                                offline: error == .offline)
+            } catch {
+                return .failure(message: "读取失败", temporary: true)
+            }
+        case .grok:
+            let credential: GrokCredential
+            switch account.credentialKind {
+            case .authFile:
+                credential = .authFile(account.resolvedAuthURL)
+            case .pastedToken, .apiKey:
+                guard case .found(let token) = credentials.lookup(for: account.id), !token.isEmpty else {
+                    return .failure(message: "未设置 access_token", suggestion: "请重新填写凭据。", requiresCredentialEdit: true)
+                }
+                credential = .token(token)
+            }
+            do {
+                let usage = try await GrokUsageService.shared.fetch(credential: credential)
+                return .percent(remaining: usage.lowestRemaining, limitReached: usage.limitReached, grok: usage)
+            } catch let error as GrokError {
+                let temporary: Bool
+                switch error {
+                case .notInstalled, .notLoggedIn, .authFileMissing, .tokenExpired: temporary = true
+                default: temporary = false
+                }
+                return .failure(message: error.errorDescription ?? "读取失败", suggestion: error.suggestion, temporary: temporary)
+            } catch {
+                return .failure(message: error.localizedDescription, temporary: true)
+            }
+        case .codex:
+            let credential: CodexCredential
+            switch account.credentialKind {
+            case .authFile:
+                credential = .authFile(account.resolvedAuthURL)
+            case .pastedToken, .apiKey:
+                guard case .found(let token) = credentials.lookup(for: account.id), !token.isEmpty else {
+                    return .failure(message: "未设置 access_token", suggestion: "请重新填写凭据。", requiresCredentialEdit: true)
+                }
+                credential = .token(token, accountID: account.accountIDHint)
+            }
+            do {
+                let usage = try await CodexUsageService.shared.fetch(credential: credential)
+                let windows = [usage.primary, usage.secondary].compactMap { $0 }
+                return .percent(remaining: windows.map(\.remainingPercent).min(), limitReached: usage.limitReached, codex: usage)
+            } catch let error as CodexUsageError {
+                let temporary: Bool
+                switch error {
+                case .network: temporary = true
+                default: temporary = false
+                }
+                return .failure(message: error.errorDescription ?? "读取失败", suggestion: error.suggestion, temporary: temporary)
+            } catch {
+                return .failure(message: error.localizedDescription, temporary: true)
+            }
+        case .gemini:
+            do {
+                let usage = try await GeminiProService.shared.fetch()
+                let windows = [usage.primary, usage.secondary].compactMap { $0 }
+                return .percent(remaining: windows.map(\.remainingPercent).min(), limitReached: usage.limitReached, gemini: usage)
+            } catch let error as GeminiProError {
+                let temporary: Bool
+                switch error {
+                case .notRunning, .credentials, .network: temporary = true
+                default: temporary = false
+                }
+                return .failure(message: error.errorDescription ?? "读取失败", suggestion: error.suggestion, temporary: temporary)
+            } catch {
+                return .failure(message: error.localizedDescription, temporary: true)
+            }
         }
     }
 
-    /// 统一处理「拿到额度 → 写状态 → 评估预警」，三个服务商共用。
-    private func applySuccess(_ account: APIAccount,
-                              remaining: Double?,
-                              limitReached: Bool,
-                              grok: GrokUsage? = nil,
-                              codex: CodexUsage? = nil,
-                              gemini: GeminiProUsage? = nil) {
-        let balance = AccountBalance(
-            accountID: account.id,
-            updatedAt: Date(),
-            successAt: Date(),
-            errorMessage: nil,
-            remainingPercent: remaining ?? 0,
-            isLimitReached: limitReached,
-            grokUsage: grok,
-            codexUsage: codex,
-            geminiUsage: gemini
-        )
-        balances[account.id] = balance
-        accountsNeedingKey.remove(account.id)
-        backoffUntil[account.id] = nil
-        AlertEngine.shared.evaluate(account: account, balance: balance)
+    private func apply(_ outcome: RefreshOutcome, for account: APIAccount) {
+        switch outcome {
+        case .skipped:
+            return
+        case .percent(let remaining, let limitReached, let grok, let codex, let gemini):
+            consecutiveTemporaryFailures[account.id] = nil
+            rateLimitedUntil[account.id] = nil
+            var balance = balances[account.id] ?? AccountBalance(accountID: account.id)
+            balance.updatedAt = now()
+            balance.successAt = now()
+            balance.errorMessage = nil
+            balance.errorSuggestion = nil
+            balance.remainingPercent = remaining
+            balance.isLimitReached = limitReached
+            if let grok { balance.grokUsage = grok }
+            if let codex { balance.codexUsage = codex }
+            if let gemini { balance.geminiUsage = gemini }
+            balance.deepSeek = nil
+            balances[account.id] = balance
+            accountsNeedingKey.remove(account.id)
+            backoffUntil[account.id] = nil
+            invalidateCodexAuthSummary(account.id)
+            alertEngine.evaluate(account: account, balance: balance, enabled: account.alertEnabled)
+        case .deepSeek(let payload):
+            var balance = balances[account.id] ?? AccountBalance(accountID: account.id)
+            balance.updatedAt = now()
+            balance.successAt = now()
+            balance.errorMessage = nil
+            balance.errorSuggestion = nil
+            balance.deepSeek = payload
+            balance.remainingPercent = nil
+            balance.isLimitReached = false
+            balances[account.id] = balance
+            accountsNeedingKey.remove(account.id)
+            backoffUntil[account.id] = nil
+            rateLimitedUntil[account.id] = nil
+            consecutiveTemporaryFailures[account.id] = nil
+            alertEngine.evaluate(account: account, balance: balance, enabled: account.alertEnabled)
+        case .failure(let message, let suggestion, let temporary, let retryAfter, let requiresCredentialEdit, let offline):
+            var previous = balances[account.id] ?? AccountBalance(accountID: account.id)
+            previous.updatedAt = now()
+            previous.errorMessage = message
+            previous.errorSuggestion = suggestion
+            balances[account.id] = previous
+            if requiresCredentialEdit { accountsNeedingKey.insert(account.id) }
+            if offline { isOnline = false }
+            let current = now()
+            // 429（有无 Retry-After）为服务端限流，所有触发源均遵守；缺失重试头使用默认冷却。
+            let isRateLimit = message == "429" || message.contains("过于频繁") || retryAfter != nil
+            if isRateLimit {
+                let cooldown = retryAfter.map { max($0, 1) } ?? defaultRateLimitCooldown
+                rateLimitedUntil[account.id] = current.addingTimeInterval(cooldown)
+                backoffUntil[account.id] = nil
+            } else if temporary {
+                let streak = min((consecutiveTemporaryFailures[account.id] ?? 0) + 1, 5)
+                consecutiveTemporaryFailures[account.id] = streak
+                let delay = minimumTemporaryBackoff * TimeInterval(streak)
+                backoffUntil[account.id] = current.addingTimeInterval(delay)
+            } else {
+                backoffUntil[account.id] = current.addingTimeInterval(backoffInterval)
+                consecutiveTemporaryFailures[account.id] = nil
+            }
+            if current.timeIntervalSince(lastBackoffCleanup) > 300 {
+                lastBackoffCleanup = current
+                backoffUntil = backoffUntil.filter { $0.value > current }
+                rateLimitedUntil = rateLimitedUntil.filter { $0.value > current }
+            }
+            DebugLog.write(.refreshFailed)
+        }
     }
 
-    /// 统一处理失败：保留上一次的值，只把错误挂上去 —— 界面会标成「数据已过期」。
-    /// `treatAsTemporary` 为真时不退避（例如「对方应用没开」，用户随时可能打开）。
-    private func applyFailure(_ account: APIAccount,
-                              error: Error,
-                              message: String,
-                              temporary: Bool = false,
-                              grokError: GrokError? = nil,
-                              codexError: CodexUsageError? = nil,
-                              geminiError: GeminiProError? = nil) {
-        var previous = balances[account.id] ?? AccountBalance(accountID: account.id)
-        previous.errorMessage = message
-        previous.updatedAt = Date()
-        if let grokError { previous.grokError = grokError }
-        if let codexError { previous.codexError = codexError }
-        if let geminiError { previous.geminiError = geminiError }
-        balances[account.id] = previous
+    var requestCounter: Int { requestCount }
 
-        backoffUntil[account.id] = temporary ? nil : Date().addingTimeInterval(backoffInterval)
-        DebugLog.write("「\(account.name)」额度读取失败：\(message)")
+    // MARK: - 菜单栏状态
+
+    private var menuBarCandidates: [APIAccount] {
+        accounts.filter { $0.isEnabled && $0.showsInMenuBar }
     }
 
-    /// 清掉上一次的结构化错误（成功时不能留着旧错误，否则界面会一直显示告警）
-    private func clearErrors(_ id: UUID) {
-        guard var balance = balances[id] else { return }
-        balance.grokError = nil
-        balance.codexError = nil
-        balance.geminiError = nil
+    func recomputeMenuBarState() {
+        // 只有「轮播且候选数大于一」时允许存在定时器；其余模式立即释放。
+        if menuBarMode == .carousel, menuBarCandidates.count > 1 {
+            restartRotationTimer()
+        } else {
+            restartRotationTimer()
+        }
+    }
+
+    var menuBarOrderedAccounts: [APIAccount] {
+        accounts.sorted { $0.sortOrder < $1.sortOrder }
+    }
+
+    var menuBarVisibleAccounts: [APIAccount] {
+        menuBarOrderedAccounts.filter { $0.isEnabled && $0.showsInMenuBar }
+    }
+
+    func menuBarAccountForDisplay() -> APIAccount? {
+        let visible = menuBarVisibleAccounts
+        guard !visible.isEmpty else { return nil }
+        switch menuBarMode {
+        case .smart:
+            let ordered = QuotaEvaluator.smartOrder(visible, balances: balances)
+            return ordered.first ?? visible.first
+        case .fixed:
+            if let id = menuBarFixedAccountID, let account = visible.first(where: { $0.id == id }) { return account }
+            // 固定项删除或停用：回退智能模式，保留说明。
+            return QuotaEvaluator.smartOrder(visible, balances: balances).first ?? visible.first
+        case .sideBySide:
+            let selected = menuBarSideBySideIDs.compactMap { id in visible.first { $0.id == id } }
+            let chosen = selected.isEmpty ? Array(visible.prefix(2)) : Array(selected.prefix(4))
+            return chosen.first
+        case .carousel:
+            return visible[menuBarRotation % visible.count]
+        case .minimal:
+            return QuotaEvaluator.smartOrder(visible, balances: balances).first ?? visible.first
+        }
+    }
+
+    func menuBarSideBySideAccounts() -> [APIAccount] {
+        let visible = menuBarVisibleAccounts
+        let selected = menuBarSideBySideIDs.compactMap { id in visible.first { $0.id == id } }
+        return selected.isEmpty ? Array(visible.prefix(2)) : Array(selected.prefix(4))
+    }
+
+    func status(for account: APIAccount, windowPreference: WindowPreference? = nil) -> QuotaStatus {
+        QuotaEvaluator.status(account: account, balance: balances[account.id], windowPreference: windowPreference)
+    }
+
+    /// 菜单栏显示的选中窗口重置时刻；不使用所有窗口最早时间。
+    func menuBarReset(for account: APIAccount) -> Date? {
+        let selected = QuotaEvaluator.selectedMenuBarWindows(account: account, balance: balances[account.id])
+        let now = now()
+        return selected.compactMap(\.resetsAt).filter { $0 > now }.min()
+    }
+
+    func overviewWindows(for account: APIAccount) -> [QuotaWindow] {
+        QuotaEvaluator.selectedWindows(account: account, balance: balances[account.id],
+                                       preference: account.overviewPreference)
+    }
+
+    func overviewStatus(for account: APIAccount) -> QuotaStatus {
+        status(for: account, windowPreference: account.overviewPreference)
+    }
+
+    func overviewReset(for account: APIAccount) -> Date? {
+        let selected = overviewWindows(for: account)
+        let now = now()
+        return selected.compactMap(\.resetsAt).filter { $0 > now }.min()
+    }
+
+    /// 测试/预览注入；不用于真实运行路径。
+    func setBalanceForTesting(_ balance: AccountBalance, for id: UUID) {
         balances[id] = balance
     }
 
-    // MARK: - Grok
+    func isRequestInFlight(_ id: UUID) -> Bool { inFlightGenerations[id] != nil }
+    func setOfflineForTesting(_ offline: Bool) { isOnline = !offline }
+    func fetchOutcomeForTesting(_ account: APIAccount) async -> RefreshOutcome { await fetchOutcome(for: account) }
 
-    private func refreshGrok(_ account: APIAccount) async {
-        let credential: GrokCredential
-        switch account.credentialKind {
-        case .authFile:
-            credential = .authFile(account.resolvedAuthURL)
-        case .pastedToken:
-            guard case .found(let token) = credentials.lookup(for: account.id), !token.isEmpty else {
-                balances[account.id] = AccountBalance(
-                    accountID: account.id,
-                    errorMessage: "未设置 access_token"
-                )
-                accountsNeedingKey.insert(account.id)
-                return
-            }
-            credential = .token(token)
-        }
-
-        do {
-            let usage = try await GrokUsageService.shared.fetch(credential: credential)
-            clearErrors(account.id)
-            applySuccess(account,
-                         remaining: usage.lowestRemaining,
-                         limitReached: usage.limitReached,
-                         grok: usage)
-            DebugLog.write("Grok 额度「\(account.name)」："
-                           + "剩余=\(usage.lowestRemaining.map { String(format: "%.0f%%", $0) } ?? "无")，"
-                           + "窗口=\(usage.windows.map(\.windowLabel).joined(separator: " / "))")
-        } catch {
-            let grokError = error as? GrokError
-            // 「对方应用没开 / 没登录」是最常见的临时状态，不退避 ——
-            // 否则用户登录完还得干等 15 分钟才会再连一次。
-            let temporary: Bool
-            switch grokError {
-            case .notInstalled, .notLoggedIn, .authFileMissing, .tokenExpired: temporary = true
-            default: temporary = false
-            }
-            applyFailure(account,
-                         error: error,
-                         message: error.localizedDescription,
-                         temporary: temporary,
-                         grokError: grokError)
-        }
-    }
-
-    // MARK: - Codex
-
-    /// Codex 额度。凭据两种来源：auth.json 路径（Codex 自己续期）或用户粘贴的 token。
-    private func refreshCodex(_ account: APIAccount) async {
-        let credential: CodexCredential
-        switch account.credentialKind {
-        case .authFile:
-            credential = .authFile(account.resolvedAuthURL)
-        case .pastedToken:
-            guard case .found(let token) = credentials.lookup(for: account.id), !token.isEmpty else {
-                balances[account.id] = AccountBalance(
-                    accountID: account.id,
-                    errorMessage: "未设置 access_token"
-                )
-                accountsNeedingKey.insert(account.id)
-                return
-            }
-            credential = .token(token, accountID: account.accountIDHint)
-        }
-
-        do {
-            let usage = try await CodexUsageService.shared.fetch(credential: credential)
-            let windows = [usage.primary, usage.secondary].compactMap { $0 }
-            // 多窗口时取最紧张的那个作为账号级的「剩余」
-            let remaining = windows.map(\.remainingPercent).min()
-            clearErrors(account.id)
-            applySuccess(account,
-                         remaining: remaining,
-                         limitReached: usage.limitReached,
-                         codex: usage)
-            DebugLog.write("Codex 额度「\(account.name)」：套餐=\(usage.planType ?? "?")，"
-                           + "剩余=\(remaining.map { String(format: "%.0f%%", $0) } ?? "无")，"
-                           + "熔断=\(usage.limitReached)")
-        } catch {
-            applyFailure(account,
-                         error: error,
-                         message: error.localizedDescription,
-                         codexError: error as? CodexUsageError)
-        }
-    }
-
-    // MARK: - Gemini Pro
-
-    private func refreshGemini(_ account: APIAccount) async {
-        do {
-            let usage = try await GeminiProService.shared.fetch()
-            let windows = [usage.primary, usage.secondary].compactMap { $0 }
-            let remaining = windows.map(\.remainingPercent).min()
-            clearErrors(account.id)
-            applySuccess(account,
-                         remaining: remaining,
-                         limitReached: usage.limitReached,
-                         gemini: usage)
-            DebugLog.write("Gemini 额度「\(account.name)」："
-                           + "剩余=\(remaining.map { String(format: "%.0f%%", $0) } ?? "无")，"
-                           + "窗口=\(windows.map(\.windowLabel).joined(separator: " / "))，"
-                           + "熔断=\(usage.limitReached)")
-        } catch {
-            let geminiError = error as? GeminiProError
-            // 「Antigravity 没开」和「还没登录」都是**用户随时能自己解决**的临时状态。
-            // 这两种不退避 —— 否则要干等满 15 分钟才会再去连一次。
-            let temporary = geminiError.map { e -> Bool in
-                switch e {
-                case .notRunning, .credentials: return true
-                default:                        return false
-                }
-            } ?? false
-            applyFailure(account,
-                         error: error,
-                         message: error.localizedDescription,
-                         temporary: temporary,
-                         geminiError: geminiError)
-        }
+    /// 测试辅助：直接替换账号集合，不触发真实导入或网络。
+    func replaceAccountsForTesting(_ newAccounts: [APIAccount]) {
+        accounts = newAccounts
+        for account in newAccounts { accountGenerations[account.id, default: 0] += 1 }
+        _ = saveAccounts()
     }
 
     // MARK: - 账号管理
 
-    func addAccount(name: String,
-                    provider: Provider,
-                    apiKey: String,
-                    threshold: Double,
-                    authFilePath: String? = nil,
-                    credentialKind: LocalCredentialKind = .authFile,
-                    accountIDHint: String? = nil) {
-        var account = APIAccount(
-            name: name.isEmpty ? provider.displayName : name,
-            provider: provider,
-            alertThreshold: threshold
-        )
-        account.authFilePath = authFilePath
-        account.credentialKind = credentialKind
-        account.accountIDHint = accountIDHint
-        // 凭据只有粘贴 token 时才存进加密文件；auth.json 模式的凭据由对方自己维护
-        if !apiKey.isEmpty { account.keySuffix = String(apiKey.suffix(4)) }
-
-        accounts.append(account)
-        accountStore.save(accounts)
-        if !apiKey.isEmpty { credentials.setKey(apiKey, for: account.id) }
-        accountsNeedingKey.remove(account.id)
-        if selectedAccountID == nil { selectedAccountID = accounts.first?.id }
-        Task { await refresh(account, force: true) }
+    private func nextSortOrder() -> Int {
+        (accounts.map(\.sortOrder).max() ?? -1) + 1
     }
 
-    func updateAccount(_ account: APIAccount, newKey: String?) {
-        guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+    private func sortAccountsIfNeeded() {
+        if accounts.allSatisfy({ $0.sortOrder == 0 }), accounts.count > 1 {
+            for index in accounts.indices { accounts[index].sortOrder = index }
+        }
+    }
+
+    @discardableResult
+    func saveAccounts() -> Bool {
+        guard !blockedByMigrationFailure else { return false }
+        let ok = accountStore.save(accounts)
+        codexAuthSummaryCache.removeAll()
+        codexAuthSummaryCheckedAt.removeAll()
+        recomputeMenuBarState()
+        return ok
+    }
+
+    /// 新增与编辑共用完整模型；保存成功后才按需刷新一次。返回是否落盘成功。
+    @discardableResult
+    func addAccount(_ account: APIAccount, apiKey: String? = nil) -> Bool {
+        guard !blockedByMigrationFailure else { return false }
+        var newAccount = account
+        newAccount.id = UUID()
+        newAccount.sortOrder = nextSortOrder()
+        let accountsBefore = accounts
+        let needsBefore = accountsNeedingKey
+        let writeKey = apiKey.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+        if let writeKey {
+            newAccount.keySuffix = String(writeKey.suffix(4))
+            guard credentials.setKey(writeKey, for: newAccount.id) else {
+                DebugLog.write(.credentialsSaveFailed)
+                return false
+            }
+        }
+        accounts.append(newAccount)
+        guard accountStore.save(accounts) else {
+            accounts = accountsBefore
+            accountsNeedingKey = needsBefore
+            if writeKey != nil { _ = credentials.removeKey(for: newAccount.id) }
+            DebugLog.write(.accountsSaveFailed)
+            return false
+        }
+        codexAuthSummaryCache.removeAll()
+        codexAuthSummaryCheckedAt.removeAll()
+        restartTimer()
+        recomputeMenuBarState()
+        accountsNeedingKey.remove(newAccount.id)
+        if !env.isTest && newAccount.isEnabled && !env.isDemo {
+            Task { await refresh(newAccount, source: .manual) }
+        }
+        return true
+    }
+
+    @discardableResult
+    func updateAccount(_ account: APIAccount, newKey: String?) -> Bool {
+        guard !blockedByMigrationFailure,
+              let index = accounts.firstIndex(where: { $0.id == account.id }) else { return false }
         var updated = account
-        if let newKey, !newKey.isEmpty {
-            updated.keySuffix = String(newKey.suffix(4))
-            credentials.setKey(newKey, for: account.id)
+        let old = accounts[index]
+        let accountsBefore = accounts
+        let needsBefore = accountsNeedingKey
+        let balanceBefore = balances[account.id]
+        let writeKey = newKey.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+        let oldCredential = credentials.lookup(for: account.id).value
+        let removeStoredKey = updated.provider != .deepseek && updated.credentialKind == .authFile
+            && old.usesStoredKey && account.credentialKindRaw == LocalCredentialKind.authFile.rawValue
+        let identityChanged = writeKey != nil || old.credentialKind != updated.credentialKind
+            || old.authFilePath != updated.authFilePath || old.accountIDHint != updated.accountIDHint
+            || removeStoredKey
+
+        // 1) 先执行凭据变更；任何失败立即回滚凭据和内存状态。
+        if let writeKey {
+            updated.keySuffix = String(writeKey.suffix(4))
+            guard credentials.setKey(writeKey, for: account.id) else {
+                DebugLog.write(.credentialsSaveFailed)
+                return false
+            }
+        } else if removeStoredKey {
+            guard credentials.removeKey(for: account.id) else {
+                DebugLog.write(.credentialsSaveFailed)
+                return false
+            }
+            updated.keySuffix = ""
+        } else if case .found(let saved) = credentials.lookup(for: account.id) {
+            updated.keySuffix = String(saved.suffix(4))
+        }
+        // 2) 再保存账号列表；失败则把凭据也完整回滚，避免磁盘出现新 Key 配旧账号。
+        accounts[index] = updated
+        guard accountStore.save(accounts) else {
+            accounts = accountsBefore
+            accountsNeedingKey = needsBefore
+            if writeKey != nil {
+                if let oldCredential { _ = credentials.setKey(oldCredential, for: account.id) }
+                else { _ = credentials.removeKey(for: account.id) }
+            } else if removeStoredKey, let oldCredential {
+                _ = credentials.setKey(oldCredential, for: account.id)
+            }
+            DebugLog.write(.accountsSaveFailed)
+            return false
+        }
+        // 3) 保存成功后才清旧余额、递增代数并按需刷新。
+        if old.isEnabled && !updated.isEnabled && !identityChanged {
+            accountGenerations[account.id, default: 0] += 1
+        }
+        if identityChanged {
+            accountGenerations[account.id, default: 0] += 1
+            balances[account.id] = nil
+            backoffUntil[account.id] = nil
+            rateLimitedUntil[account.id] = nil
+            consecutiveTemporaryFailures[account.id] = nil
+            lastAttemptAt[account.id] = nil
+            alertEngine.resetCooldown(for: account.id)
+            invalidateCodexAuthSummary(account.id)
+        }
+        codexAuthSummaryCache.removeAll()
+        codexAuthSummaryCheckedAt.removeAll()
+        restartTimer()
+        recomputeMenuBarState()
+        if writeKey != nil || removeStoredKey {
             accountsNeedingKey.remove(account.id)
         }
-        accounts[index] = updated
-        accountStore.save(accounts)
-        Task { await refresh(updated, force: true) }
+        if !env.isTest && updated.isEnabled && !env.isDemo {
+            Task { await refresh(updated, source: .manual) }
+        }
+        _ = balanceBefore
+        return true
     }
 
-    func deleteAccount(_ account: APIAccount) {
+    @discardableResult
+    func deleteAccount(_ account: APIAccount) -> Bool {
+        guard !blockedByMigrationFailure else { return false }
+        let accountsBefore = accounts
+        let needsBefore = accountsNeedingKey
+        let oldCredential = credentials.lookup(for: account.id).value
+        guard credentials.removeKey(for: account.id) else { return false }
+        let balancesBefore = balances[account.id]
+        accountGenerations[account.id, default: 0] += 1
         accounts.removeAll { $0.id == account.id }
+        guard accountStore.save(accounts) else {
+            accounts = accountsBefore
+            accountsNeedingKey = needsBefore
+            if let oldCredential { _ = credentials.setKey(oldCredential, for: account.id) }
+            DebugLog.write(.accountsSaveFailed)
+            return false
+        }
         balances[account.id] = nil
-        credentials.removeKey(for: account.id)
         accountsNeedingKey.remove(account.id)
         backoffUntil[account.id] = nil
-        accountStore.save(accounts)
-        if selectedAccountID == account.id {
-            selectedAccountID = accounts.first?.id
-        }
+        rateLimitedUntil[account.id] = nil
+        consecutiveTemporaryFailures[account.id] = nil
+        lastAttemptAt[account.id] = nil
+        menuBarSideBySideIDs.removeAll { $0 == account.id }
+        if menuBarFixedAccountID == account.id { menuBarFixedAccountID = nil }
+        codexAuthSummaryCache.removeAll()
+        codexAuthSummaryCheckedAt.removeAll()
+        restartTimer()
+        recomputeMenuBarState()
+        _ = balancesBefore
+        return true
     }
 
-    /// 「导入本机 Grok」用：把 `~/.grok/auth.json` 加进来。已经加过就返回 nil。
+    func setOverviewWindow(_ account: APIAccount, window: WindowPreference?) {
+        guard !blockedByMigrationFailure,
+              let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        let before = accounts
+        accounts[index].overviewWindow = window
+        guard accountStore.save(accounts) else { accounts = before; return }
+        recomputeMenuBarState()
+    }
+
+    func pinAccountInOverview(_ account: APIAccount, pinned: Bool) {
+        guard !blockedByMigrationFailure else { return }
+        let before = accounts
+        for index in accounts.indices where accounts[index].provider == account.provider {
+            accounts[index].isPinnedInOverview = pinned && accounts[index].id == account.id
+        }
+        guard accountStore.save(accounts) else { accounts = before; return }
+    }
+
+    func setAccountEnabled(_ account: APIAccount, enabled: Bool) {
+        guard !blockedByMigrationFailure,
+              let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        let before = accounts
+        accounts[index].isEnabled = enabled
+        guard accountStore.save(accounts) else { accounts = before; return }
+        if !enabled {
+            accountGenerations[account.id, default: 0] += 1
+            lastAttemptAt[account.id] = nil
+        }
+        restartTimer()
+        recomputeMenuBarState()
+    }
+
+    func moveAccount(from source: IndexSet, to destination: Int) {
+        guard !blockedByMigrationFailure else { return }
+        let before = accounts
+        var ordered = menuBarOrderedAccounts
+        ordered.move(fromOffsets: source, toOffset: destination)
+        for index in ordered.indices { ordered[index].sortOrder = index }
+        accounts = ordered
+        guard accountStore.save(accounts) else { accounts = before; return }
+        recomputeMenuBarState()
+    }
+
     @discardableResult
     func addLocalGrokAccount() -> APIAccount? {
+        guard !blockedByMigrationFailure, !env.isDemo, !env.isTest,
+              !env.disableNetwork, !env.skipLocalImport else { return nil }
         let target = GrokAuthStore.defaultAuthFileURL
-        let already = accounts.contains {
-            $0.provider == .grok && $0.credentialKind == .authFile
-                && $0.resolvedAuthURL.path == target.path
-        }
-        guard !already else { return nil }
-
-        var account = APIAccount(name: "Grok（本机）",
-                                 provider: .grok,
-                                 alertThreshold: Self.defaultThreshold)
+        guard GrokAuthStore.hasDefaultCredential else { return nil }
+        guard !accounts.contains(where: { $0.provider == .grok && $0.credentialKind == .authFile && $0.resolvedAuthURL.path == target.path }) else { return nil }
+        let before = accounts
+        var account = APIAccount(name: "Grok（本机）", provider: .grok, alertThreshold: Self.defaultThreshold)
         account.credentialKind = .authFile
+        account.sortOrder = nextSortOrder()
         accounts.append(account)
-        accountStore.save(accounts)
-        if selectedAccountID == nil { selectedAccountID = account.id }
-        Task { await refresh(account, force: true) }
+        guard accountStore.save(accounts) else { accounts = before; return nil }
+        restartTimer()
+        recomputeMenuBarState()
+        Task { await refresh(account, source: .manual) }
         return account
     }
 
-    /// 「导入本机 Codex」用：把 `~/.codex/auth.json` 加进来。已经加过就返回 nil。
     @discardableResult
     func addLocalCodexAccount() -> APIAccount? {
+        guard !blockedByMigrationFailure, !env.isDemo, !env.isTest,
+              !env.disableNetwork, !env.skipLocalImport else { return nil }
         let target = CodexAuthStore.defaultAuthFileURL
-        let already = accounts.contains {
-            $0.provider == .codex && $0.credentialKind == .authFile
-                && $0.resolvedAuthURL.path == target.path
-        }
-        guard !already else { return nil }
-
-        var account = APIAccount(name: "Codex（本机）",
-                                 provider: .codex,
-                                 alertThreshold: Self.defaultThreshold)
+        guard CodexAuthStore.hasDefaultCredential else { return nil }
+        guard !accounts.contains(where: { $0.provider == .codex && $0.credentialKind == .authFile && $0.resolvedAuthURL.path == target.path }) else { return nil }
+        let before = accounts
+        var account = APIAccount(name: "Codex（本机）", provider: .codex, alertThreshold: Self.defaultThreshold)
         account.credentialKind = .authFile
+        account.sortOrder = nextSortOrder()
         accounts.append(account)
-        accountStore.save(accounts)
-        if selectedAccountID == nil { selectedAccountID = account.id }
-        Task { await refresh(account, force: true) }
+        guard accountStore.save(accounts) else { accounts = before; return nil }
+        restartTimer()
+        recomputeMenuBarState()
+        Task { await refresh(account, source: .manual) }
         return account
     }
 
-    /// 「导入本机 Gemini Pro」用：把本机 Antigravity 探测加进来。
     @discardableResult
     func addLocalGeminiAccount() -> APIAccount? {
-        let already = accounts.contains { $0.provider == .gemini }
-        guard !already else { return nil }
-
-        let account = APIAccount(name: "Gemini Pro",
-                                 provider: .gemini,
-                                 alertThreshold: Self.defaultThreshold)
+        guard !blockedByMigrationFailure, !env.isDemo, !env.isTest,
+              !env.disableNetwork, !env.skipLocalImport, geminiAvailable else { return nil }
+        guard !accounts.contains(where: { $0.provider == .gemini }) else { return nil }
+        let before = accounts
+        let account = APIAccount(name: "Gemini Pro", provider: .gemini, alertThreshold: Self.defaultThreshold)
         accounts.append(account)
-        accountStore.save(accounts)
-        if selectedAccountID == nil { selectedAccountID = account.id }
-        Task { await refresh(account, force: true) }
+        guard accountStore.save(accounts) else { accounts = before; return nil }
+        restartTimer()
+        recomputeMenuBarState()
+        Task { await refresh(account, source: .manual) }
         return account
     }
 
-    // MARK: - 凭据
-
-    /// 这个账号是不是缺 Key（迁移没成功，或凭据文件被删/换机后解不开）
-    func needsKey(_ account: APIAccount) -> Bool {
-        accountsNeedingKey.contains(account.id)
-    }
-
-    /// 供编辑器「测试连接」用：取已保存的凭据，不改动任何状态
-    func lookupCredential(_ id: UUID) -> CredentialLookup {
-        credentials.lookup(for: id)
-    }
-
-    /// 删掉某个账号已保存的凭据（例如从「粘贴 token」切成「读 auth.json」）
+    func needsKey(_ account: APIAccount) -> Bool { accountsNeedingKey.contains(account.id) }
+    func lookupCredential(_ id: UUID) -> CredentialLookup { credentials.lookup(for: id) }
     func clearCredential(for id: UUID) {
-        credentials.removeKey(for: id)
-        accountsNeedingKey.remove(id)
+        guard !blockedByMigrationFailure else { return }
+        if credentials.removeKey(for: id) { accountsNeedingKey.remove(id) }
     }
 
-    /// 扫一遍凭据，找出需要用户重新填入 Key 的账号。
-    /// 只标记「曾经有过 Key」的账号 —— 从没填过的走正常的新建流程，不用额外提示。
     private func refreshAccountsNeedingKey() {
         var needs: Set<UUID> = []
-        for account in accounts where !account.keySuffix.isEmpty {
+        for account in accounts {
+            if account.provider == .deepseek {
+                if case .found = credentials.lookup(for: account.id) { continue }
+                needs.insert(account.id)
+                continue
+            }
+            guard !account.keySuffix.isEmpty else { continue }
             if case .found = credentials.lookup(for: account.id) { continue }
             needs.insert(account.id)
         }
         accountsNeedingKey = needs
     }
 
-    /// 一次性迁移：把钥匙串里的 Key 搬进本地加密文件。
-    ///
-    /// 读取钥匙串会弹一次系统授权框 —— 这是最后一次，之后不再用钥匙串。
-    /// 用户取消或读取失败都不影响账号可用性，只是那个账号会被标成「需重新填入」。
-    @discardableResult
-    private func migrateLegacyCredentialsIfNeeded() async -> Bool {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "credentialMigrationDone") else { return false }
-        defaults.set(true, forKey: "credentialMigrationDone")
-
-        let candidates = accounts.filter { !$0.keySuffix.isEmpty }
-        guard !candidates.isEmpty else {
-            DebugLog.write("凭据迁移：没有需要迁移的账号，跳过")
-            return false
-        }
-
-        // 先让菜单栏图标画出来再弹授权框，否则看起来像启动卡住了
-        try? await Task.sleep(for: .seconds(1.2))
-        DebugLog.write("凭据迁移：开始，候选账号 \(candidates.count) 个")
-
-        let ids = candidates.map(\.id)
-        // SecItemCopyMatching 会同步阻塞等用户授权，放后台线程做，别冻住界面
-        let found = await Task.detached(priority: .utility) { () -> [UUID: String] in
-            var result: [UUID: String] = [:]
-            for id in ids {
-                if let key = LegacyKeychain.read(for: id), !key.isEmpty {
-                    result[id] = key
-                }
-            }
-            return result
-        }.value
-
-        // 只清理确实写进新存储的那些，读失败的原样留着，避免误删唯一的副本
-        var migratedIDs: [UUID] = []
-        for (id, key) in found where credentials.setKey(key, for: id) {
-            migratedIDs.append(id)
-        }
-
-        if !migratedIDs.isEmpty {
-            await Task.detached(priority: .utility) {
-                for id in migratedIDs { LegacyKeychain.delete(for: id) }
-            }.value
-        }
-
-        if migratedIDs.isEmpty {
-            DebugLog.write("凭据迁移：\(candidates.count) 个候选都没读到（未授权或钥匙串里已无条目），需手动重填")
-        } else {
-            DebugLog.write("凭据迁移：成功 \(migratedIDs.count)/\(candidates.count)，已清理对应钥匙串条目")
-        }
-        refreshAccountsNeedingKey()
-        return !migratedIDs.isEmpty
-    }
-
-    /// 清空本地保存的全部 API Key（账号、预警线都不动）
-    func clearAllCredentials() {
-        credentials.removeAll()
-        for index in accounts.indices where !accounts[index].keySuffix.isEmpty {
-            accountsNeedingKey.insert(accounts[index].id)
-        }
-        accountStore.save(accounts)
-        DebugLog.write("凭据：已清空本地全部 API Key")
-    }
-
-    /// 设置页展示用：凭据文件的真实路径
     var credentialStorageLocation: String { credentials.storageLocation }
-
-    /// 设置页展示用：密钥绑定方式
     var credentialBindingDescription: String { credentials.bindingDescription }
 
-    // MARK: - 按服务商分组
-
-    var grokAccounts: [APIAccount] { accounts.filter { $0.provider == .grok } }
-    var codexAccounts: [APIAccount] { accounts.filter { $0.provider == .codex } }
-    var geminiAccounts: [APIAccount] { accounts.filter { $0.provider == .gemini } }
-
-    func enabledAccounts(of provider: Provider) -> [APIAccount] {
-        accounts.filter { $0.provider == provider && $0.isEnabled }
-    }
-
-    /// 某个服务商下所有已启用账号里最低的剩余百分比 —— 最紧张的那个才是真正的约束
-    func lowestRemaining(of provider: Provider) -> Double? {
-        enabledAccounts(of: provider)
-            .compactMap { balances[$0.id]?.remainingPercent }
-            .min()
-    }
-
-    var enabledAccounts: [APIAccount] {
-        accounts.filter(\.isEnabled)
-    }
-
-    var hasAccounts: Bool { !accounts.isEmpty }
-
-    /// 设置页里「新账号默认预警线」
     var defaultAlertThreshold: Double {
-        let value = UserDefaults.standard.double(forKey: "defaultAlertThreshold")
+        let value = defaults.double(forKey: "defaultAlertThreshold")
         return value > 0 ? value : Self.defaultThreshold
     }
 
-    // MARK: - Codex
+    var enabledAccounts: [APIAccount] { accounts.filter(\.isEnabled) }
+    var overviewAccounts: [APIAccount] {
+        menuBarOrderedAccounts.filter { $0.isEnabled && $0.showsInOverview }
+    }
 
-    /// 取某个 Codex 账号的凭据摘要（套餐 / 过期时间），总览页展示用。
-    /// 不缓存 —— 每次读盘很便宜，而且 auth.json 会被 Codex 随时更新。
+    func enabledAccounts(of provider: Provider) -> [APIAccount] {
+        menuBarOrderedAccounts.filter { $0.provider == provider && $0.isEnabled }
+    }
+
+    func overviewAccounts(of provider: Provider) -> [APIAccount] {
+        overviewAccounts.filter { $0.provider == provider }
+    }
+
+    func orderedProviders() -> [Provider] {
+        providerOrder.filter { provider in overviewAccounts.contains { $0.provider == provider } }
+    }
+
+    /// 仅生产 Codex authFile 账号可生成不含 token 的显示摘要；演示/测试与非 Codex 账号一律 nil。
+    /// 视图只能读取缓存，不得触发文件探测。
     func codexAuthSummary(for account: APIAccount) -> CodexAuth? {
-        switch account.credentialKind {
-        case .authFile:
-            return CodexAuthStore.load(from: account.resolvedAuthURL)
-        case .pastedToken:
-            guard case .found(let token) = credentials.lookup(for: account.id) else { return nil }
-            return CodexAuthStore.resolve(.token(token, accountID: account.accountIDHint))
+        guard !env.isDemo && !env.isTest, account.provider == .codex,
+              account.credentialKind == .authFile, account.isEnabled else { return nil }
+        let now = now()
+        if let cached = codexAuthSummaryCache[account.id],
+           let checked = codexAuthSummaryCheckedAt[account.id],
+           now.timeIntervalSince(checked) < 60 {
+            return cached.asCodexAuth
         }
-    }
-
-    // MARK: - 菜单栏
-
-    /// 菜单栏要轮播的服务商（只含已启用的）。
-    ///
-    /// 顺序固定按 `Provider.allCases`，不跟着账号列表的增删走 ——
-    /// 否则每次导入一个账号，轮播的先后顺序就变一遍，看着像在乱跳。
-    var menuBarProviders: [Provider] {
-        Provider.allCases.filter { !enabledAccounts(of: $0).isEmpty }
-    }
-
-    /// 不轮播时固定显示的那一家。没设过、或设的那家已经不在列表里 → nil。
-    var menuBarPinnedProvider: Provider? {
-        Provider(rawValue: menuBarPinnedProviderRaw)
-    }
-
-    /// 设置「不轮播时固定显示哪一家」。传 nil 表示回到轮播顺序的第一家。
-    func setMenuBarPinnedProvider(_ provider: Provider?) {
-        let value = provider?.rawValue ?? ""
-        guard value != menuBarPinnedProviderRaw else { return }
-        menuBarPinnedProviderRaw = value
-        UserDefaults.standard.set(value, forKey: Self.pinnedProviderKey)
-        DebugLog.write("菜单栏：固定显示 \(provider?.displayName ?? "（未指定，用第一家）")")
-    }
-
-    /// 当前轮到的那一家。一家都没启用时返回 nil。
-    var currentMenuBarProvider: Provider? {
-        let providers = menuBarProviders
-        guard !providers.isEmpty else { return nil }
-
-        // 不轮播：听用户选的那一家。选的那家被停用/删掉了就退回第一家 ——
-        // 不能因为一个失效的选择让菜单栏整块变空。
-        if menuBarRotateSeconds <= 0 {
-            if let pinned = menuBarPinnedProvider, providers.contains(pinned) { return pinned }
-            return providers[0]
+        let resolved = CodexAuthStore.load(from: account.resolvedAuthURL)
+        if let resolved {
+            codexAuthSummaryCache[account.id] = CodexAuthSummary(planType: resolved.planType, expiresAt: resolved.expiresAt)
+        } else {
+            codexAuthSummaryCache[account.id] = nil
         }
-
-        // 轮播：取模而不是直接索引 —— 账号被删掉之后 `menuBarRotation` 可能已经越界，
-        // 取模能让它在下一个 tick 之前也落在合法范围里。
-        return providers[menuBarRotation % providers.count]
+        codexAuthSummaryCheckedAt[account.id] = now
+        return resolved
     }
 
-    /// 某一家的菜单栏状态。配色口径和环形图完全一致，见 `MenuBarStatus` 的注释。
-    ///
-    /// 数据取不到就是红灯：菜单栏上每家只显示一个数字，数据坏了那个数字就没有意义 ——
-    /// 这时候给橙色会被误读成「额度偏低」。
-    func menuBarStatus(for provider: Provider) -> MenuBarStatus {
-        let enabled = enabledAccounts(of: provider)
-        guard !enabled.isEmpty else { return .loading }
-
-        let known = enabled.compactMap { balances[$0.id] }
-        guard !known.isEmpty else { return .loading }
-
-        if known.contains(where: { $0.errorMessage != nil }) { return .error }
-        if known.contains(where: { $0.isLimitReached }) { return .critical }
-
-        guard let lowest = lowestRemaining(of: provider) else { return .loading }
-        // 和 QuotaStyle.tint 同一套分档：≥50 绿 / ≥20 橙 / <20 红
-        if lowest < 20 { return .critical }
-        if lowest < 50 { return .warning }
-        return .normal
+    func invalidateCodexAuthSummary(_ id: UUID) {
+        codexAuthSummaryCache[id] = nil
+        codexAuthSummaryCheckedAt[id] = nil
     }
 
-    /// 菜单栏当前显示的那一家的状态（无参版本给 `MenuBarLabel` 用）。
-    func menuBarStatus() -> MenuBarStatus {
-        guard hasAccounts else { return .error }
-        guard let provider = currentMenuBarProvider else { return .loading }
-        return menuBarStatus(for: provider)
+    /// 折叠时的代表账号：取有效余量最低的账号，并注明名称；绝不拼接不同账号窗口。
+    func representativeAccount(of provider: Provider) -> APIAccount? {
+        let candidates = overviewAccounts(of: provider)
+        guard !candidates.isEmpty else { return nil }
+        if let pinned = candidates.first(where: { $0.isPinnedInOverview }) { return pinned }
+        return QuotaEvaluator.smartOrder(candidates, balances: balances, restrictToMenuBar: false, useOverviewPreference: true).first ?? candidates.first
+    }
+    func stop() {
+        isTerminating = true
+        refreshTimer?.invalidate()
+        rotationTimer?.invalidate()
+        refreshTimer = nil
+        rotationTimer = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        observers.removeAll()
+        if !env.isTest && !env.isDemo { NetworkMonitor.shared.stop() }
     }
 
-    /// 某一家的菜单栏文本，形如 `GR 37%`。
-    /// 同一家可能有多个账号，取最短的那个剩余百分比。
-    func menuBarText(for provider: Provider) -> String {
-        guard !enabledAccounts(of: provider).isEmpty else { return "" }
-        guard let lowest = lowestRemaining(of: provider) else {
-            return "\(provider.menuBarPrefix) …"
-        }
-        return "\(provider.menuBarPrefix) \(Int(lowest.rounded()))%"
+    deinit {
+        refreshTimer?.invalidate()
+        rotationTimer?.invalidate()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
+}
 
-    /// 菜单栏当前显示的那一家的文本。
-    ///
-    /// 只显示一家（而不是三家并排）是刻意的：`GR 37% · CX 20% · GP 85%` 太长了，
-    /// 菜单栏那一格会把旁边的图标挤掉。轮流显示，颜色跟着**它自己**的额度状态走。
-    func menuBarText() -> String {
-        guard let provider = currentMenuBarProvider else {
-            return hasAccounts ? "…" : ""
-        }
-        return menuBarText(for: provider)
-    }
 
-    func menuBarSymbol(for provider: Provider) -> String {
-        Self.symbol(for: menuBarStatus(for: provider))
-    }
+/// 仅保留界面需要的凭据显示字段，不包含 access token。
+struct CodexAuthSummary: Equatable {
+    var planType: String?
+    var expiresAt: Date?
 
-    func menuBarSymbol() -> String {
-        guard hasAccounts else { return "gauge.medium" }
-        return Self.symbol(for: menuBarStatus())
-    }
-
-    /// 状态 → 图标。形状表达「哪一类问题」，颜色表达「多严重」：
-    /// 仪表盘 = 正常，三角 = 额度偏低，八角 = 快用完，圆圈 = 取不到数，箭头 = 还在查。
-    private static func symbol(for status: MenuBarStatus) -> String {
-        switch status {
-        case .normal:   return "gauge.medium"
-        case .warning:  return "exclamationmark.triangle.fill"
-        case .critical: return "exclamationmark.octagon.fill"
-        case .error:    return "exclamationmark.circle.fill"
-        case .loading:  return "arrow.triangle.2.circlepath"
-        }
+    var asCodexAuth: CodexAuth {
+        CodexAuth(accessToken: "", accountID: nil, planType: planType, expiresAt: expiresAt)
     }
 }

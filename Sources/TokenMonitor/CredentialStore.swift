@@ -59,22 +59,88 @@ final class CredentialStore {
 
     // MARK: - 状态
 
-    private let vaultURL = AppPaths.file("credentials.vault.json")
-    private let storeURL = AppPaths.file("credentials.json")
+    private var vaultURL: URL { AppPaths.file("credentials.vault.json") }
+    private var storeURL: URL { AppPaths.file("credentials.json") }
+    private var activeDirectory: URL = AppPaths.dataDirectory
 
     private let lock = NSLock()
     private var vault: VaultFile?
     private var entries: [String: String] = [:]
     private var didLoad = false
+    private var loadState: CredentialLoadState = .notLoaded
     private var keyCache: SymmetricKey?
 
     private init() {}
+
+    enum CredentialLoadState {
+        case notLoaded
+        case missing
+        case loaded
+        case corrupted
+        case unreadable
+    }
+
+    /// 凭据文件当前是否处于损坏/不可读状态；用于上层阻止继续写入。
+    var isBlockedForWrite: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        syncDirectoryIfNeeded()
+        loadIfNeeded()
+        return loadState == .corrupted || loadState == .unreadable
+    }
+
+    /// 受控恢复：仅在用户明确要求时备份损坏原件并重建空凭据库。
+    @discardableResult
+    func recoverCorruptedStore() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        syncDirectoryIfNeeded()
+        loadIfNeeded()
+        guard loadState == .corrupted || loadState == .unreadable else { return false }
+        guard let data = try? Data(contentsOf: storeURL),
+              (try? JSONDecoder().decode(CredentialFile.self, from: data)) == nil,
+              AppPaths.backupForRecovery(storeURL, original: data) else { return false }
+        entries = [:]
+        guard persist(), let written = try? Data(contentsOf: storeURL),
+              (try? JSONDecoder().decode(CredentialFile.self, from: written))?.entries.isEmpty == true else { return false }
+        vault = nil
+        loadState = .loaded
+        keyCache = nil
+        return true
+    }
+
+    func reloadAfterRepair() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        syncDirectoryIfNeeded()
+        vault = nil
+        didLoad = false
+        keyCache = nil
+        loadIfNeeded()
+        return loadState == .loaded
+    }
+
+    /// 测试用：切换隔离目录后重置内存缓存。
+    func resetCacheForTesting() {
+        lock.lock()
+        activeDirectory = AppPaths.dataDirectory
+        vault = nil
+        entries = [:]
+        didLoad = false
+        loadState = .notLoaded
+        keyCache = nil
+        lock.unlock()
+    }
+
+    /// 确保单例的加密文件位置跟随当前 AppPaths 目录，并重置缓存。
+    func syncDirectoryForTesting() { resetCacheForTesting() }
 
     // MARK: - 对外读写
 
     func lookup(for accountID: UUID) -> CredentialLookup {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         loadIfNeeded()
 
         guard let stored = entries[accountID.uuidString] else { return .missing }
@@ -86,7 +152,12 @@ final class CredentialStore {
     func setKey(_ key: String, for accountID: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         loadIfNeeded()
+        guard loadState != .corrupted, loadState != .unreadable else {
+            DebugLog.write(.credentialsSaveFailed)
+            return false
+        }
 
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -94,20 +165,34 @@ final class CredentialStore {
             return persist()
         }
         guard let sealed = seal(trimmed) else {
-            DebugLog.write("凭据：加密失败，账号 \(accountID.uuidString.prefix(8))")
+            DebugLog.write(.credentialsSaveFailed)
             return false
         }
+        let previous = entries[accountID.uuidString]
         entries[accountID.uuidString] = sealed
-        return persist()
+        guard persist() else {
+            if let previous { entries[accountID.uuidString] = previous }
+            else { entries[accountID.uuidString] = nil }
+            return false
+        }
+        return true
     }
 
     @discardableResult
     func removeKey(for accountID: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         loadIfNeeded()
+        guard loadState != .corrupted, loadState != .unreadable else { return false }
+        let previous = entries[accountID.uuidString]
+        guard previous != nil else { return true }
         entries[accountID.uuidString] = nil
-        return persist()
+        guard persist() else {
+            entries[accountID.uuidString] = previous
+            return false
+        }
+        return true
     }
 
     /// 清空全部凭据。只删密文，不删密钥文件 —— 密钥留着，下次还能继续用。
@@ -115,18 +200,48 @@ final class CredentialStore {
     func removeAll() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         loadIfNeeded()
+        guard loadState != .corrupted, loadState != .unreadable else { return false }
+        let previous = entries
+        guard !previous.isEmpty else { return true }
         entries.removeAll()
-        return persist()
+        guard persist() else {
+            entries = previous
+            return false
+        }
+        return true
     }
 
     // MARK: - 展示用
 
     var storageLocation: String { storeURL.path }
 
+    var vaultLocation: String { vaultURL.path }
+
+    /// 把旧钥匙串里的条目写入本机加密文件，逐条回读验证。返回成功迁移的 ID。
+    /// 不删除旧钥匙串，调用方可以保留回滚路径。
+    func migrateFromLegacy(_ keys: [UUID: String]) -> [UUID] {
+        var migrated: [UUID] = []
+        for (id, key) in keys where !key.isEmpty {
+            guard setKey(key, for: id) else { continue }
+            if case .found(let readBack) = lookup(for: id), readBack == key.trimmingCharacters(in: .whitespacesAndNewlines) {
+                migrated.append(id)
+            }
+        }
+        return migrated
+    }
+
+    /// 写入后回读校验，供迁移流程使用。
+    func verify(_ key: String, for accountID: UUID) -> Bool {
+        if case .found(let value) = lookup(for: accountID) { return value == key }
+        return false
+    }
+
     var isMachineBound: Bool {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         return loadOrCreateVault()?.seedSource == "machine"
     }
 
@@ -137,6 +252,7 @@ final class CredentialStore {
     var bindingDescription: String {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         switch loadOrCreateVault()?.seedSource {
         case "machine": return "密钥绑定本机硬件"
         case "file": return "密钥存于本机文件"
@@ -147,6 +263,7 @@ final class CredentialStore {
     var hasStoredCredentials: Bool {
         lock.lock()
         defer { lock.unlock() }
+        syncDirectoryIfNeeded()
         loadIfNeeded()
         return !entries.isEmpty
     }
@@ -181,6 +298,7 @@ final class CredentialStore {
     }
 
     private func encryptionKey() -> SymmetricKey? {
+        syncDirectoryIfNeeded()
         if let keyCache { return keyCache }
         guard let vault = loadOrCreateVault() else { return nil }
 
@@ -188,7 +306,7 @@ final class CredentialStore {
         switch vault.seedSource {
         case "machine":
             guard let uuid = DeviceIdentity.platformUUID else {
-                DebugLog.write("凭据：凭据按机器绑定写入，但本机 UUID 取不到")
+                DebugLog.write(.credentialsSaveFailed)
                 return nil
             }
             seed = Data(uuid.utf8)
@@ -209,12 +327,43 @@ final class CredentialStore {
 
     // MARK: - 落盘
 
+    /// AppPaths 目录切换（测试/演示隔离）后，重新绑定本单例的目录与缓存。
+    private func syncDirectoryIfNeeded() {
+        let current = AppPaths.dataDirectory
+        guard activeDirectory != current else { return }
+        activeDirectory = current
+        vault = nil
+        entries = [:]
+        didLoad = false
+        loadState = .notLoaded
+        keyCache = nil
+    }
+
     private func loadIfNeeded() {
         guard !didLoad else { return }
         didLoad = true
-        guard let data = try? Data(contentsOf: storeURL),
-              let file = try? JSONDecoder().decode(CredentialFile.self, from: data) else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: storeURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            loadState = (try? FileManager.default.destinationOfSymbolicLink(atPath: storeURL.path)) == nil
+                ? .missing : .unreadable
+            entries = [:]
+            return
+        } catch {
+            loadState = .unreadable
+            entries = [:]
+            DebugLog.write(.credentialsSaveFailed)
+            return
+        }
+        guard let file = try? JSONDecoder().decode(CredentialFile.self, from: data) else {
+            loadState = .corrupted
+            entries = [:]
+            DebugLog.write(.credentialsSaveFailed)
+            return
+        }
         entries = file.entries
+        loadState = .loaded
     }
 
     private func persist() -> Bool {
@@ -224,6 +373,7 @@ final class CredentialStore {
     }
 
     private func loadOrCreateVault() -> VaultFile? {
+        syncDirectoryIfNeeded()
         if let vault { return vault }
 
         if let data = try? Data(contentsOf: vaultURL),
@@ -233,10 +383,10 @@ final class CredentialStore {
         }
 
         // 有密文却没有密钥文件 —— 这不是首次使用，是密钥文件被删了。
-        // 此时绝不能新建 salt：那会静默生成一个解不开已存凭据的新密钥，
-        // 用户只会看到「余额取不到」而完全不知道原因。宁可明确失败。
+        // 此时绝不能新建 salt：那会静默生成一个解不开已存凭据的新密钥。
+        // 只有 credentials.json 明确不存在（首次安装）才允许初始化。
         if FileManager.default.fileExists(atPath: storeURL.path) {
-            DebugLog.write("凭据：密钥文件缺失但存在密文，拒绝新建密钥")
+            DebugLog.write(.credentialsSaveFailed)
             return nil
         }
 
@@ -248,11 +398,15 @@ final class CredentialStore {
                                 fileSeed: nil)
         if !machineBound { created.fileSeed = Self.randomBytes() }
 
-        vault = created
-        if let data = try? JSONEncoder().encode(created) {
-            AppPaths.write(data, to: vaultURL)
+        guard let data = try? JSONEncoder().encode(created),
+              AppPaths.write(data, to: vaultURL),
+              let readBack = try? Data(contentsOf: vaultURL),
+              readBack == data else {
+            DebugLog.write(.credentialsSaveFailed)
+            return nil
         }
-        DebugLog.write("凭据：初始化密钥（\(created.seedSource)）")
+        vault = created
+        DebugLog.write(.credentialsSaved)
         return created
     }
 

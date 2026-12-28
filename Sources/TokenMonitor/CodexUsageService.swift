@@ -236,7 +236,7 @@ final class CodexUsageService {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("TokenMonitor/1.10", forHTTPHeaderField: "User-Agent")
+        request.setValue("Quota/3.0", forHTTPHeaderField: "User-Agent")
         request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
         if let accountID = auth.accountID, !accountID.isEmpty {
             request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")

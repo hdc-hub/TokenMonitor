@@ -1,169 +1,166 @@
 #!/bin/bash
-# 一键打包 Token查询：生成 .app 和可分发的 .dmg / .pkg 安装包
-# 用法：bash build.sh
-set -e
+# 打包 Quota：生成 .app、.dmg、.pkg 与 SHA256SUMS.txt（不安装、不覆盖既有应用）
+#
+# 可移植用法：
+#   SCRATCH_PATH=/tmp/quota-build OUT=/tmp/quota-out bash build.sh
+#   bash build.sh   # 未指定时使用系统临时目录，不写入源码树
+#
+# 所有编译缓存、签名暂存、镜像暂存都在仓库外；通用脚本不含本机私有路径。
+set -euo pipefail
 
-VERSION="2.0.1"
-# 打包序号。Apple 要求 CFBundleVersion 单调递增，和 VERSION 分开维护：
-# VERSION 变了不一定动它，但每次发出去的新包都应该把它加一。
-BUILD="21"
+VERSION="3.0.0"
+BUILD="32"
 
-# 项目根目录 = 本脚本所在目录。这样 clone 到任意路径都能直接跑，
-# 也不会把开发机的绝对路径写进仓库。
 PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APPNAME="Quota"
+VOLNAME="Quota"
 
-# 产物默认输出到项目下的 dist/。想放到别处可覆盖：
-#   OUT=~/Desktop bash build.sh
-OUT="${OUT:-$PROJ/dist}"
-mkdir -p "$OUT"
+# QUOTA_APP_DIR 可由本机入口指定。通用脚本同时识别常见的应用目录。
+safe_path() {
+  python3 - "$1" "$2" "$PROJ" "${QUOTA_APP_DIR:-}" <<'PYTHON'
+import os, sys, unicodedata
+from pathlib import Path
 
-APPNAME="Token查询"
-VOLNAME="Token查询"
-DMG="$OUT/$APPNAME-$VERSION.dmg"
-PKG="$OUT/$APPNAME-$VERSION.pkg"
+name, raw, source, formal = sys.argv[1:]
+def reject(reason):
+    sys.exit(f"✗ {name} {reason}")
+def key(path):
+    return unicodedata.normalize("NFC", str(path)).casefold()
+if any(c in raw for c in "\r\n"):
+    reject("包含换行符")
+path = Path(raw).expanduser().absolute()
+# macOS 的 /tmp 和 /var 是系统别名。用户提供的目录及其上级不得是软链接。
+for part in (*path.parents, path):
+    if part.is_symlink() and str(part) not in ("/tmp", "/var"):
+        reject("不能经过软链接")
+path = path.resolve()
+blocked = {key(Path(source).resolve())}
+if formal:
+    blocked.add(key(Path(formal).expanduser().resolve()))
+for part in (path, *path.parents):
+    if key(part) in blocked or part.name.casefold().endswith(".app") or part.name.casefold() in ("app", "applications"):
+        reject("不能位于源码、正式应用目录或应用包内")
+if path.exists() and not path.is_dir():
+    reject("需要目录")
+print(path)
+PYTHON
+}
+
+TMPDIR="$(safe_path TMPDIR "${TMPDIR:-/tmp}")"
+export TMPDIR
+if [[ -n "${OUT:-}" ]]; then OUT="$(safe_path OUT "$OUT")"; fi
+if [[ -n "${SCRATCH_PATH:-}" ]]; then SCRATCH_PATH="$(safe_path SCRATCH_PATH "$SCRATCH_PATH")"; fi
+OUT="${OUT:-$(mktemp -d "$TMPDIR/quota-out.XXXXXX")}"
+SCRATCH_PATH="${SCRATCH_PATH:-$(mktemp -d "$TMPDIR/quota-scratch.XXXXXX")}"
+if [[ "$OUT/" == "$SCRATCH_PATH/"* || "$SCRATCH_PATH/" == "$OUT/"* ]]; then
+  echo "✗ OUT 和 SCRATCH_PATH 必须相互独立" >&2
+  exit 1
+fi
+for candidate in "$OUT/$APPNAME.app" "$OUT/$APPNAME-$VERSION.dmg" "$OUT/$APPNAME-$VERSION.pkg" "$OUT/SHA256SUMS.txt"; do
+  if [[ -e "$candidate" || -L "$candidate" ]]; then
+    echo "✗ 输出目标已存在，请使用新的 OUT 目录：$candidate" >&2
+    exit 1
+  fi
+done
+mkdir -p "$OUT" "$SCRATCH_PATH"
+WORK="$(mktemp -d "$TMPDIR/quota-stage.XXXXXX")"
+STAGE="$WORK/image"
+TMPDMG="$WORK/temp.dmg"
+MOUNTED_VOL="$WORK/edit"
+DMG_VOL="$WORK/verify"
+cleanup() {
+  local vol
+  for vol in "$DMG_VOL" "$MOUNTED_VOL"; do
+    if [[ -d "$vol" ]] && python3 -c 'import os,sys; sys.exit(not os.path.ismount(sys.argv[1]))' "$vol"; then
+      hdiutil detach "$vol" >/dev/null || { echo "✗ 无法卸载，保留暂存目录 $WORK" >&2; exit 1; }
+    fi
+  done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+mkdir -p "$STAGE" "$MOUNTED_VOL" "$DMG_VOL"
 
 cd "$PROJ"
+echo "==> 编译 release（scratch=${SCRATCH_PATH}）"
+swift build -c release --disable-sandbox --scratch-path "$SCRATCH_PATH"
+BIN_DIR="$(swift build -c release --show-bin-path --scratch-path "$SCRATCH_PATH")"
+BIN="$BIN_DIR/TokenMonitor"
+[[ -x "$BIN" ]] || { echo "✗ 找不到可执行文件 $BIN" >&2; exit 1; }
 
-echo "==> 编译 release"
-swift build -c release --disable-sandbox
-
-# ---------------------------------------------------------------------------
-# 组装 + 签名一律在 /tmp 里做，**不要在项目目录里做**。
-#
-# 项目如果放在 iCloud 的桌面 / 文稿下（本机就是），整个路径由 FileProvider 托管
-# （xattr 里能看到 com.apple.fileprovider.fpfs#P），系统会**异步**给文件重新打上
-# com.apple.FinderInfo。codesign 一读到这个 xattr 就报
-#
-#   resource fork, Finder information, or similar detritus not allowed
-#
-# 而且这个错误是**在签名写完 _CodeSignature 之后**、校验阶段才报出来的，
-# 所以现象很迷惑：bundle 里签名文件在，`codesign --verify` 却过不了；
-# 更糟的是如果 codesign 直接失败退出，dmg / pkg 会照着**没有签名**的 bundle
-# 打包出去（挂载后报 "code has no resources but signature indicates they must be present"），
-# 而这一步不会有任何提示。
-#
-# /tmp 不在 FileProvider 管辖下，一次就签干净。
-# ---------------------------------------------------------------------------
-STAGE=$(mktemp -d /tmp/tokenmonitor-stage.XXXXXX)
 APP="$STAGE/$APPNAME.app"
-
 echo "==> 组装 App bundle"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$PROJ/.build/release/TokenMonitor" "$APP/Contents/MacOS/"
+cp "$BIN" "$APP/Contents/MacOS/TokenMonitor"
 cp "$PROJ/Resources/Info.plist" "$APP/Contents/"
 cp "$PROJ/Resources/AppIcon.icns" "$APP/Contents/Resources/"
+cp "$PROJ/Resources/icon_1024.png" "$APP/Contents/Resources/"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# 版本号以本脚本顶部的 VERSION / BUILD 为唯一事实来源。Resources/Info.plist 只当模板，
-# **不要**指望里面那份是对的 —— 以前这里原样拷贝，结果 App 自报 1.10、安装包却叫 2.0，
-# 「关于本机」显示的版本和下载下来的文件名对不上。
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$APP/Contents/Info.plist"
 
-echo "==> ad-hoc 签名"
+echo "==> 临时 ad-hoc 签名（非 Apple Developer ID，未公证）"
 xattr -cr "$APP" 2>/dev/null || true
-codesign --force --sign - "$APP" 2>&1 || true
-
-# 签完必须验一次。不验的话「签名没成功」会一路静默传到 dmg / pkg 里。
-if codesign --verify --strict "$APP" 2>/dev/null; then
-    echo "    签名校验通过"
-else
-    echo "    ✗ 签名校验没通过，dmg / pkg 里的 App 会被 Gatekeeper 拦下，已中止打包"
-    rm -rf "$STAGE"
-    exit 1
-fi
+codesign --force --sign - "$APP" >/dev/null 2>&1
+codesign --verify --strict "$APP" >/dev/null 2>&1 || { echo "✗ 签名校验失败" >&2; exit 1; }
 
 echo "==> 打包 dmg"
-# dmg 直接用 STAGE 当源目录（App 已经在里面），再加一个「拖到 Applications」的软链
 ln -s /Applications "$STAGE/Applications"
+if ! diskutil image create from --volumeName "$VOLNAME" --format UDRW "$STAGE" "$TMPDMG" >/dev/null 2>&1; then
+  hdiutil create -volname "$VOLNAME" -srcfolder "$STAGE" -ov -format UDRW -fs HFS+ "$TMPDMG" >/dev/null
+fi
+hdiutil attach "$TMPDMG" -readwrite -noverify -nobrowse -noautoopen -mountpoint "$MOUNTED_VOL" >/dev/null
+xattr -cr "$MOUNTED_VOL/$APPNAME.app" 2>/dev/null || true
+hdiutil detach "$MOUNTED_VOL" >/dev/null 2>&1
 
-TMPDMG="/tmp/tokenmonitor-tmp.dmg"
-rm -f "$TMPDMG"
-hdiutil create -volname "$VOLNAME" -srcfolder "$STAGE" -ov -format UDRW -fs HFS+ "$TMPDMG" >/dev/null
-
-hdiutil attach "$TMPDMG" -readwrite -noverify -noautoopen >/dev/null
-sleep 1
-
-# 设置「拖拽安装」窗口布局；需要 Finder 自动化权限，失败不影响 dmg 可用
-osascript >/dev/null 2>&1 <<APPLESCRIPT || echo "    （窗口布局跳过，dmg 仍可正常拖拽安装）"
-tell application "Finder"
-  tell disk "$VOLNAME"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set the bounds of container window to {200, 120, 780, 540}
-    set theViewOptions to the icon view options of container window
-    set arrangement of theViewOptions to not arranged
-    set icon size of theViewOptions to 120
-    set text size of theViewOptions to 13
-    set position of item "$APPNAME.app" of container window to {150, 200}
-    set position of item "Applications" of container window to {430, 200}
-    update without registering applications
-    delay 1
-    close
-  end tell
-end tell
-APPLESCRIPT
-
-sync
-
-# Finder 写窗口布局时会给卷里的 .app 打上 com.apple.FinderInfo 等扩展属性，
-# 这会让 ad-hoc 签名失效（挂载后 codesign --verify --strict 报
-# "Disallowed xattr com.apple.FinderInfo"）。图标位置存在卷根目录的 .DS_Store 里，
-# 跟这个 xattr 无关，清掉不影响拖拽布局。
-xattr -cr "/Volumes/$VOLNAME/$APPNAME.app" 2>/dev/null || true
-
-hdiutil detach "/Volumes/$VOLNAME" >/dev/null 2>&1 \
-  || hdiutil detach "/Volumes/$VOLNAME" -force >/dev/null 2>&1 || true
-
-rm -f "$DMG"
+DMG="$OUT/$APPNAME-$VERSION.dmg"
+PKG="$OUT/$APPNAME-$VERSION.pkg"
 hdiutil convert "$TMPDMG" -format UDZO -o "$DMG" >/dev/null
-codesign --force --sign - "$DMG" 2>/dev/null || true
-
-rm -f "$TMPDMG"
+codesign --force --sign - "$DMG" >/dev/null 2>&1 || true
+hdiutil verify "$DMG" >/dev/null || { echo "✗ DMG 校验失败" >&2; exit 1; }
 
 echo "==> 打包 pkg"
-PKGROOT=$(mktemp -d /tmp/tokenmonitor-pkg.XXXXXX)
+PKGROOT="$(mktemp -d "$WORK/pkg.XXXXXX")"
 mkdir -p "$PKGROOT/Applications"
-# 同 dmg：不要资源叉 / 扩展属性，否则会多出一堆 `._xxx` 一起被装进 /Applications
 ditto --norsrc --noextattr "$APP" "$PKGROOT/Applications/$APPNAME.app"
 find "$PKGROOT" -name '._*' -delete 2>/dev/null || true
-# 同上：清掉 ditto 带过来的扩展属性，否则装出来的 App 签名是坏的
 xattr -cr "$PKGROOT/Applications/$APPNAME.app" 2>/dev/null || true
-rm -f "$PKG"
-# 这一步会打几条 "write: Permission denied" 出来，**不是失败**：
-# 新 macOS 给每个新建文件都挂 com.apple.provenance，且删掉后立刻又会挂上，
-# pkgbuild 看到扩展属性就会为它写一个 `._xxx` 伴随条目，写那玩意儿时会报这个。
-# 不影响安装，App 装出来是好的。
-pkgbuild --root "$PKGROOT" \
-         --identifier com.hdc.tokenmonitor \
-         --version "$VERSION" \
-         --install-location / "$PKG" >/dev/null
+pkgbuild --root "$PKGROOT" --identifier com.hdc.tokenmonitor --version "$VERSION" --install-location / "$PKG" >/dev/null
 rm -rf "$PKGROOT"
 
-echo "==> 输出可直接双击运行的 .app 到 $OUT"
-rm -rf "$OUT/$APPNAME.app"
+echo "==> 输出独立 App"
 ditto --norsrc --noextattr "$APP" "$OUT/$APPNAME.app"
-# 桌面 / 文稿目录下 FileProvider 会很快又打上 FinderInfo，本地签名因此失效。
-# 这里再清一次，让刚拿到手时是干净的。签名失效不影响双击运行（App 未被隔离）。
 xattr -cr "$OUT/$APPNAME.app" 2>/dev/null || true
 
-rm -rf "$STAGE"
-
-echo "==> 校验 dmg 里的 App 签名"
-# 这一步是兜底：签名出问题时，光看打包日志是看不出来的
-if hdiutil attach "$DMG" -nobrowse -readonly >/dev/null 2>&1; then
-    if codesign --verify --strict "/Volumes/$VOLNAME/$APPNAME.app" 2>/dev/null; then
-        echo "    ✓ 有效"
-    else
-        echo "    ✗ dmg 里的 App 签名无效，分发出去首次打开会被拦"
-    fi
-    hdiutil detach "/Volumes/$VOLNAME" >/dev/null 2>&1 \
-      || hdiutil detach "/Volumes/$VOLNAME" -force >/dev/null 2>&1 || true
+echo "==> 校验三处 APP 与产物"
+hdiutil attach "$DMG" -nobrowse -readonly -noautoopen -mountpoint "$DMG_VOL" >/dev/null
+codesign --verify --strict "$DMG_VOL/$APPNAME.app" >/dev/null 2>&1 || { echo "✗ DMG 内 App 签名无效" >&2; exit 1; }
+hdiutil detach "$DMG_VOL" >/dev/null
+xattr -cr "$OUT/$APPNAME.app" 2>/dev/null || true
+if codesign --verify --strict "$OUT/$APPNAME.app" >/dev/null 2>&1; then
+  echo "    ✓ 输出位置独立 App 严格签名有效"
+else
+  # 非同步临时目录复核；若仅因同步目录附加 FinderInfo，保留原件并如实报告。
+  CLEANCHECK="$(mktemp -d "$WORK/appcheck.XXXXXX")"
+  ditto --norsrc --noextattr "$OUT/$APPNAME.app" "$CLEANCHECK/$APPNAME.app"
+  codesign --verify --strict "$CLEANCHECK/$APPNAME.app" >/dev/null 2>&1 || { echo "✗ 输出 App 在非同步目录也签名无效" >&2; exit 1; }
+  rm -rf "$CLEANCHECK"
+  echo "    ! 输出目录 FileProvider 扩展属性影响严格校验，非同步临时副本有效，原件保留"
 fi
+PKGEXP="$(mktemp -d "$WORK/pkgcheck.XXXXXX")"
+pkgutil --expand-full "$PKG" "$PKGEXP/expanded" >/dev/null
+PKGAPP="$(find "$PKGEXP/expanded" -type d -name "$APPNAME.app" | head -1)"
+xattr -cr "$PKGAPP" 2>/dev/null || true
+codesign --verify --strict "$PKGAPP" >/dev/null 2>&1 || { echo "✗ PKG 内 App 签名无效" >&2; exit 1; }
+rm -rf "$PKGEXP"
+/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$OUT/$APPNAME.app/Contents/Info.plist" | grep -qx "$VERSION"
+/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$OUT/$APPNAME.app/Contents/Info.plist" | grep -qx "$BUILD"
 
-echo "==> 完成"
+( set -C; cd "$OUT" && shasum -a 256 "$APPNAME-$VERSION.dmg" "$APPNAME-$VERSION.pkg" > SHA256SUMS.txt )
+echo "==> 完成（$VERSION build ${BUILD}，未安装、未覆盖）"
+echo "    OUT：$OUT"
+echo "    SCRATCH_PATH：$SCRATCH_PATH"
 echo "    App：$OUT/$APPNAME.app"
 echo "    DMG：$DMG"
 echo "    PKG：$PKG"
